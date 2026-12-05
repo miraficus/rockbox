@@ -1,3 +1,4 @@
+#include "bluetooth/bt.h"
 #include "bluetooth/bt_sw_volume.h"
 #include "settings.h"
 #include "sound.h"
@@ -7,6 +8,7 @@
 #include "bluetooth/codecs.h"
 #include "bt_hci.h"
 #include "btc_av.h"
+#include "btc/btc_config.h"
 #include "button.h"
 #include "esp_a2dp_api.h"
 #include "esp_avrc_api.h"
@@ -61,7 +63,6 @@ static struct a2dp_codec *codec_list[NUM_CODECS] = {
 
 static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param);
 static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param);
-static void bt_app_avrc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param);
 static void bt_app_avrc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param);
 
 static bool bluetooth_enable_discover(void)
@@ -104,9 +105,6 @@ static bool bluetooth_enable_discover(void)
             panicf("%s set device name failed: %d", __func__, ret);
         }
         if ((ret = esp_avrc_ct_init()) != ESP_OK) {
-            panicf("%s avrcp ct init failed: %d", __func__, ret);
-        }
-        if ((ret = esp_avrc_ct_register_callback(bt_app_avrc_ct_cb)) != ESP_OK) {
             panicf("%s avrcp ct init failed: %d", __func__, ret);
         }
         if ((ret = esp_avrc_tg_init()) != ESP_OK) {
@@ -211,6 +209,7 @@ int bt_action_callback(int action, struct gui_synclist *lists)
             return ACTION_NONE;
         }
         case ACTION_STD_MENU: {
+            bt_save_volume();
             esp_bt_gap_cancel_discovery();
             esp_a2d_source_deinit();
             esp_avrc_tg_deinit();
@@ -418,6 +417,10 @@ const char * bt_heap_info_getname(int selected_item, void * data, char * buffer,
         case 4:
             snprintf(buffer, buffer_len, "real sink sampr: %lu", pcm_current_sink_caps()->samprs[pcm_get_current_sink()->configured_freq]);
             return buffer;
+        case 5:
+            snprintf(buffer, buffer_len, "A2DP queue drops: %lu",
+                     (unsigned long)esp_a2d_source_audio_queue_drops());
+            return buffer;
         default:
             return "Unknown item!!";
     }
@@ -427,7 +430,7 @@ bool bt_heap_info(void)
 {
     struct simplelist_info info;
 
-    simplelist_info_init(&info, "Bluetooth debug info:", 5, NULL);
+    simplelist_info_init(&info, "Bluetooth debug info:", 6, NULL);
     info.scroll_all = false;
     info.action_callback = bt_heap_info_action_callback;
     info.get_name = bt_heap_info_getname;
@@ -477,11 +480,44 @@ static esp_a2d_mcc_t peer_caps;
 
 static int sink_suspended = 1;
 
-static int bt_volume = 127;
-static int bt_balance = 0;
-static bool bt_has_avrcp_abs_vol = false;
+#define BT_VOLUME_MAX 127
+#define BT_VOLUME_DEFAULT 64
+#define BT_VOLUME_KEY "RockboxVolume"
+
+static int bt_volume = BT_VOLUME_DEFAULT;
+static int bt_balance;
+static int bt_saved_volume = BT_VOLUME_DEFAULT;
+static char bt_volume_peer[18];
 
 static void bt_update_volume(bool imm);
+
+static void bt_load_volume(const uint8_t *addr)
+{
+    btc_config_lock();
+    snprintf(bt_volume_peer, sizeof(bt_volume_peer), ESP_BD_ADDR_STR,
+             ESP_BD_ADDR_HEX(addr));
+    int volume = BT_VOLUME_DEFAULT;
+    btc_config_get_int(bt_volume_peer, BT_VOLUME_KEY, &volume);
+    if (volume < 0 || volume > BT_VOLUME_MAX)
+        volume = BT_VOLUME_DEFAULT;
+    bt_saved_volume = bt_volume = volume;
+    btc_config_unlock();
+}
+
+void bt_save_volume(void)
+{
+    if (esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_ENABLED)
+        return;
+
+    btc_config_lock();
+    int volume = bt_volume;
+    if (bt_volume_peer[0] && volume != bt_saved_volume) {
+        btc_config_set_int(bt_volume_peer, BT_VOLUME_KEY, volume);
+        btc_config_flush();
+        bt_saved_volume = volume;
+    }
+    btc_config_unlock();
+}
 
 bool bt_sink_suspend(void) {
     if (++sink_suspended == 1) {
@@ -518,6 +554,9 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
                 sink_suspended = 1;
                 sampr_switch_ongoing = false;
                 bt_current_state = ESP_A2D_AUDIO_STATE_SUSPEND;
+                bt_load_volume(param->conn_stat.remote_bda);
+                bt_balance = global_settings.balance;
+                bt_update_volume(true);
                 esp_bt_gap_read_remote_name(param->conn_stat.remote_bda);
             } else if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED || param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTING) {
                 if (current_codec != NULL) {
@@ -526,9 +565,11 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
                     current_codec = NULL;
                     pcm_switch_sink(PCM_SINK_BUILTIN);
                     sound_set_balance(global_settings.balance);
-                    bt_has_avrcp_abs_vol = false;
-                    bt_volume = 127;
                 }
+                bt_save_volume();
+                btc_config_lock();
+                bt_volume_peer[0] = '\0';
+                btc_config_unlock();
             }
             return;
         case ESP_A2D_MEDIA_CTRL_ACK_EVT:
@@ -610,63 +651,6 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
         default:
             logf("a2d %d\n", event);
         return;
-    }
-}
-
-static void bt_app_avrc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param) {
-    switch (event) {
-        case ESP_AVRC_CT_CONNECTION_STATE_EVT:
-            logf("avrc-ct %d %d\n", event, param->conn_stat.connected);
-            if (param->conn_stat.connected) {
-                esp_err_t err = esp_avrc_ct_send_register_notification_cmd(4, ESP_AVRC_RN_VOLUME_CHANGE, 0);
-                if (err != ESP_OK) {
-                    panicf("error registering for volume change: %d", err);
-                }
-            }
-            // Don't worry about disconnect events; if there's a serious problem
-            // then the entire bluetooth connection will drop out, which is handled
-            // elsewhere.
-            break;
-        case ESP_AVRC_CT_CHANGE_NOTIFY_EVT:
-            logf("avrc-ct %d %d\n", event, param->change_ntf.event_id);
-            if (param->change_ntf.event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
-                logf("avrc-ct new vol %d\n", param->change_ntf.event_parameter.volume);
-                if (bt_volume != param->change_ntf.event_parameter.volume) {
-                    global_status.last_volume_change = current_tick;
-                }
-                bt_volume = param->change_ntf.event_parameter.volume;
-                if (!bt_has_avrcp_abs_vol) {
-                    bt_has_avrcp_abs_vol = true;
-                    bt_update_volume(false);
-                }
-                if (!param->change_ntf.is_interim) {
-                    // Resubscribe to volume facts
-                    esp_err_t err = esp_avrc_ct_send_register_notification_cmd(4, ESP_AVRC_RN_VOLUME_CHANGE, 0);
-                    if (err != ESP_OK) {
-                        panicf("error registering for volume change: %d", err);
-                    }
-                }
-            }
-            break;
-        case ESP_AVRC_CT_PASSTHROUGH_RSP_EVT:
-            logf("avrc-ct %d %d\n", event, param->psth_rsp.key_code);
-            if (param->psth_rsp.key_state == 0) { 
-                esp_err_t err = esp_avrc_ct_send_passthrough_cmd(0, param->psth_rsp.key_code, ESP_AVRC_PT_CMD_STATE_RELEASED);
-                if (err != ESP_OK) {
-                    panicf("error sending volume change: %d", err);
-                }
-            }
-            break;
-        case ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT:
-            logf("avrc-ct %d %d\n", event, param->set_volume_rsp.volume);
-            if (bt_volume != param->set_volume_rsp.volume) {
-                global_status.last_volume_change = current_tick;
-            }
-            bt_volume = param->set_volume_rsp.volume;
-            break;
-        default:
-            logf("avrc-ct %d\n", event);
-            return;
     }
 }
 
@@ -791,74 +775,51 @@ size_t bt_read_pcm(uint8_t *buf, size_t len) {
     return written;
 }
 
-static void bt_update_volume(bool imm) {
-    if (bt_has_avrcp_abs_vol) {
-        esp_err_t err = esp_avrc_ct_send_set_absolute_volume_cmd(2, bt_volume);
-        if (err != ESP_OK) {
-            panicf("error sending volume change: %d", err);
-        }
-        int l = 0;
-        int r = 0;
-        if (bt_balance > 0) {
-            l = (-730 * bt_balance) / 100;
-        } else if (bt_balance < 0) {
-            r = (730 * bt_balance) / 100;
-        }
-        bt_sw_volume_set_volume(l, r, imm);
-    } else {
-        if (bt_volume == 0) {
-            bt_sw_volume_set_volume(-730, -730, imm);
-            return;
-        }
-        int volume = (bt_volume - 127) * 5;
-        int l = volume, r = volume;
-
-        if (bt_balance > 0) {
-            l -= (l + 730) * bt_balance / 100;
-        } else if (bt_balance < 0) {
-            r += (r + 730) * bt_balance / 100;
-        }
-        bt_sw_volume_set_volume(l, r, imm);
+static void bt_update_volume(bool imm)
+{
+    /* Attenuate the PCM from the first packet, regardless of the headset's
+     * reported absolute volume or the order of its AVRCP notifications. */
+    if (bt_volume == 0) {
+        bt_sw_volume_set_volume(-730, -730, imm);
+        return;
     }
+
+    int volume = (bt_volume - BT_VOLUME_MAX) * 5;
+    int l = volume, r = volume;
+    if (bt_balance > 0) {
+        l -= (l + 730) * bt_balance / 100;
+    } else if (bt_balance < 0) {
+        r += (r + 730) * bt_balance / 100;
+    }
+    bt_sw_volume_set_volume(l, r, imm);
 }
 
-static int bt_get_volume(void) {
-    return bt_volume - 127;
+static int bt_get_volume(void)
+{
+    return bt_volume - BT_VOLUME_MAX;
 }
 
-static void bt_set_volume(int volume) {
-    bt_volume = volume + 127;
+static void bt_set_volume(int volume)
+{
+    bt_volume = MIN(MAX(volume + BT_VOLUME_MAX, 0), BT_VOLUME_MAX);
     bt_update_volume(false);
 }
 
-static void bt_set_balance(int balance) {
+static void bt_set_balance(int balance)
+{
     bt_balance = balance;
     bt_update_volume(false);
 }
 
-static void bt_adjust_volume(int steps) {
-    if (bt_has_avrcp_abs_vol) {
-        uint8_t cmd = steps > 0 ? ESP_AVRC_PT_CMD_VOL_UP : ESP_AVRC_PT_CMD_VOL_DOWN;
-        esp_err_t err = esp_avrc_ct_send_passthrough_cmd(0, cmd, ESP_AVRC_PT_CMD_STATE_PRESSED);
-        if (err != ESP_OK) {
-            panicf("error sending volume change: %d", err);
-        }
-    } else {
-        int new_volume = bt_volume + steps;
-        if (new_volume < 0) {
-            new_volume = 0;
-        } else if (new_volume > 127) {
-            new_volume = 127;
-        }
-        bt_volume = new_volume;
-        bt_update_volume(false);
-    }
+static void bt_adjust_volume(int steps)
+{
+    bt_set_volume(bt_get_volume() + steps);
 }
 
 struct pcm_sink_volume bt_pcm_sink_volume = {
-    .volume_min = -127,
+    .volume_min = -BT_VOLUME_MAX,
     .volume_max = 0,
-    .volume_default = 0,
+    .volume_default = BT_VOLUME_DEFAULT - BT_VOLUME_MAX,
     .volume_step = 1,
     .volume_numdecimals = 0,
     .volume_unit = "",

@@ -806,6 +806,9 @@ esp_err_t esp_a2d_source_disconnect(esp_bd_addr_t remote_bda);
 
 size_t esp_a2d_source_audio_queue_len(void);
 
+/* Frames rejected because the source transmit queue was full. */
+size_t esp_a2d_source_audio_queue_drops(void);
+
 #ifdef __cplusplus
 }
 #endif

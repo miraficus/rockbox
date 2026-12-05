@@ -67,6 +67,9 @@
 #include "fixedpoint.h"
 #include "open_plugin.h"
 #include "statusbar-skinned.h"
+#ifdef HAVE_BLUETOOTH
+#include "bluetooth/bt.h"
+#endif
 
 #include "debug.h"
 
@@ -443,6 +446,9 @@ static bool clean_shutdown(enum shutdown_type sd_type,
             audio_close_recording();
 #endif
 
+#ifdef HAVE_BLUETOOTH
+            bt_save_volume();
+#endif
             system_flush();
 #ifdef HAVE_EEPROM_SETTINGS
             if (firmware_settings.initialized)

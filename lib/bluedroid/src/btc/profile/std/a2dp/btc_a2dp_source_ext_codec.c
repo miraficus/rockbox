@@ -40,6 +40,7 @@ typedef struct {
 } a2dp_source_local_param_t;
 
 static int btc_a2dp_source_state = BTC_A2DP_SOURCE_STATE_OFF;
+static size_t audio_queue_drops;
 #if A2D_DYNAMIC_MEMORY == FALSE
 static a2dp_source_local_param_t a2dp_source_local_param;
 #else
@@ -88,6 +89,7 @@ BOOLEAN btc_a2dp_source_enqueue_audio_frame(BT_HDR *p_buf)
     }
 
     if (fixed_queue_length(a2dp_source_local_param.audio_tx_q) > MAX_OUTPUT_A2DP_SRC_FRAME_QUEUE_SZ) {
+        audio_queue_drops++;
         APPL_TRACE_WARNING("%s audio tx queue overflow: %d", __func__, fixed_queue_length(a2dp_source_local_param.audio_tx_q));
         return FALSE;
     }
@@ -194,6 +196,7 @@ bool btc_a2dp_source_startup(void)
 #endif
 
     btc_a2dp_source_state = BTC_A2DP_SOURCE_STATE_ON;
+    audio_queue_drops = 0;
 
     a2dp_source_local_param.audio_tx_q = fixed_queue_new(QUEUE_SIZE_MAX);
     if(a2dp_source_local_param.audio_tx_q == NULL) {
@@ -251,6 +254,11 @@ void btc_a2dp_source_shutdown(void)
 BOOLEAN btc_a2dp_source_set_pref_mcc(tBTA_AV_HNDL hndl, tBTC_AV_CODEC_INFO *pref_mcc)
 {
     return bta_av_co_audio_set_pref_mcc(hndl, pref_mcc);
+}
+
+size_t esp_a2d_source_audio_queue_drops(void)
+{
+    return audio_queue_drops;
 }
 
 size_t esp_a2d_source_audio_queue_len(void) {
