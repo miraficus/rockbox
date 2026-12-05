@@ -209,38 +209,56 @@ static bool bcsp_receive(struct bcsp_state *state, struct bcsp_frame *frame,
     return false;
 }
 
-enum bcsp_link_result {
-    BCSP_LINK_OK,
-    BCSP_LINK_TX_TIMEOUT,
-    BCSP_LINK_NO_RESPONSE,
-    BCSP_LINK_UNRECOGNIZED_RESPONSE,
-};
-
-static enum bcsp_link_result bcsp_link_exchange(struct bcsp_state *state,
-                                                const uint8_t *request,
-                                                const uint8_t *response)
+static const char *bcsp_link_exchange(struct bcsp_state *state)
 {
     struct bcsp_frame frame;
-    unsigned int received_before = state->received_bytes;
-    for (unsigned int attempt = 0; attempt < BCSP_ATTEMPTS; attempt++) {
+    bool configuring = false;
+    bool peer_configured = false;
+    unsigned int attempts = 0;
+    while (attempts++ < BCSP_ATTEMPTS) {
+        const uint8_t *request = configuring ? link_config : link_sync;
         if (!bcsp_send(state, BCSP_LINK, request, 4))
-            return BCSP_LINK_TX_TIMEOUT;
+            return "CSR8811: UART transmit timeout";
+
         long deadline = current_tick + BCSP_TIMEOUT;
         while (bcsp_receive(state, &frame, deadline)) {
+            uint8_t channel = frame.bytes[1] & 0x0f;
             const uint8_t *message = frame.bytes + 4;
-            if ((frame.bytes[1] & 0x0f) != BCSP_LINK || frame.length != 4)
-                continue;
-            if (!memcmp(message, response, 4))
-                return BCSP_LINK_OK;
-            if (!memcmp(message, link_sync, 4))
-                bcsp_send(state, BCSP_LINK, link_sync_response, 4);
-            else if (!memcmp(message, link_config, 4))
-                bcsp_send(state, BCSP_LINK, link_config_response, 4);
+            if (channel == BCSP_LINK && frame.length == 4) {
+                if (!memcmp(message, link_sync, 4)) {
+                    if (!bcsp_send(state, BCSP_LINK, link_sync_response, 4))
+                        return "CSR8811: UART transmit timeout";
+                } else if (!memcmp(message, link_config, 4)) {
+                    if (!bcsp_send(state, BCSP_LINK, link_config_response, 4))
+                        return "CSR8811: UART transmit timeout";
+                    peer_configured = true;
+                } else if (configuring &&
+                           !memcmp(message, link_config_response, 4)) {
+                    return NULL;
+                }
+
+                /* The controller can send CONFIG without a preceding SYNC RESP. */
+                if (!configuring && (peer_configured ||
+                    !memcmp(message, link_sync_response, 4))) {
+                    configuring = true;
+                    attempts = 0;
+                    break;
+                }
+            } else if (peer_configured && channel == BCSP_HCI &&
+                       (frame.bytes[0] & (BCSP_RELIABLE | 7)) == BCSP_RELIABLE &&
+                       frame.length >= 2 && frame.length == 2u + message[1]) {
+                /* A reliable HCI event confirms the controller is already active. */
+                state->rx_seq = 1;
+                return bcsp_send(state, 0, NULL, 0) ? NULL :
+                    "CSR8811: UART transmit timeout";
+            }
         }
     }
-    if (state->received_bytes == received_before)
-        return BCSP_LINK_NO_RESPONSE;
-    return BCSP_LINK_UNRECOGNIZED_RESPONSE;
+
+    if (configuring)
+        return "CSR8811: CONFIG handshake failed";
+    return state->received_bytes ? "CSR8811: SYNC invalid UART reply" :
+        "CSR8811: SYNC no UART reply";
 }
 
 static bool csr_write(struct bcsp_state *state, uint16_t varid,
@@ -338,17 +356,7 @@ static const char *csr_establish_link(struct bcsp_state *state,
     *state = initial;
     uart_set_parity(PORT_UART0, parity);
 
-    enum bcsp_link_result sync = bcsp_link_exchange(state, link_sync,
-                                                    link_sync_response);
-    if (sync == BCSP_LINK_TX_TIMEOUT)
-        return "CSR8811: UART transmit timeout";
-    if (sync == BCSP_LINK_NO_RESPONSE)
-        return "CSR8811: SYNC no UART reply";
-    if (sync == BCSP_LINK_UNRECOGNIZED_RESPONSE)
-        return "CSR8811: SYNC invalid UART reply";
-    if (bcsp_link_exchange(state, link_config, link_config_response) != BCSP_LINK_OK)
-        return "CSR8811: CONFIG handshake failed";
-    return NULL;
+    return bcsp_link_exchange(state);
 }
 
 static void csr_save_trace(const struct csr_trace *traces, unsigned int count,
@@ -393,7 +401,8 @@ const char *erosqnative_csr8811_boot(void)
     if (error) {
         trace_count++;
         traces[1].result = csr_establish_link(&state, &traces[1], UART_PARITY_NONE);
-        error = traces[1].result;
+        if (!traces[1].result || !traces[0].length)
+            error = traces[1].result;
     }
 
     state.trace = NULL;
