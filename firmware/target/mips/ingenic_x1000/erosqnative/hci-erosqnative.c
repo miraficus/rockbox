@@ -228,10 +228,25 @@ static void hci_start_hw4(int hcd_file)
 
 static void hci_power(bool enabled)
 {
-    if (device_data.hw_rev == 3)
-        gpio_set_level(GPIO_BT_REG_ON_HW1, enabled);
-    else
+    if (device_data.hw_rev == 4) {
         gpio_set_level(GPIO_BT_REG_ON_HW4, enabled);
+        return;
+    }
+
+    /* F20 V3.3 stock rfkill sequence: switch the module supply, pulse
+     * REG_ON, then route the RTC's 32 kHz output to PB26. */
+    if (enabled) {
+        gpio_set_level(GPIO_BT_PWR, 1);
+        sleep(1);
+        gpio_set_level(GPIO_BT_REG_ON_HW1, 0);
+        sleep(1);
+        gpio_set_level(GPIO_BT_REG_ON_HW1, 1);
+        gpio_set_function(GPIO_BT_CLK32K_HW3, GPIOF_DEVICE(0));
+    } else {
+        gpio_set_function(GPIO_BT_CLK32K_HW3, GPIOF_INPUT);
+        gpio_set_level(GPIO_BT_REG_ON_HW1, 0);
+        gpio_set_level(GPIO_BT_PWR, 0);
+    }
 }
 
 const char *bt_hci_enable(void)

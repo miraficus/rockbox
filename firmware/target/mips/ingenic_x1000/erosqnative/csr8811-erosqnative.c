@@ -47,6 +47,7 @@ struct bcsp_state {
     uint8_t tx_seq;
     uint8_t rx_seq;
     uint16_t command_seq;
+    unsigned int received_bytes;
 };
 
 struct bcsp_frame {
@@ -146,7 +147,8 @@ static bool bcsp_validate(struct bcsp_frame *frame, size_t size)
     return true;
 }
 
-static bool bcsp_receive(struct bcsp_frame *frame, long deadline)
+static bool bcsp_receive(struct bcsp_state *state, struct bcsp_frame *frame,
+                         long deadline)
 {
     size_t size = 0;
     bool in_frame = false;
@@ -156,6 +158,7 @@ static bool bcsp_receive(struct bcsp_frame *frame, long deadline)
         uint8_t byte;
         if (!uart_rx_timeout(PORT_UART0, &byte, 1, remaining))
             return false;
+        state->received_bytes++;
 
         if (byte == BCSP_DELIMITER) {
             if (in_frame && !escaped && bcsp_validate(frame, size))
@@ -188,27 +191,38 @@ static bool bcsp_receive(struct bcsp_frame *frame, long deadline)
     return false;
 }
 
-static bool bcsp_link_exchange(struct bcsp_state *state, const uint8_t *request,
-                               const uint8_t *response)
+enum bcsp_link_result {
+    BCSP_LINK_OK,
+    BCSP_LINK_TX_TIMEOUT,
+    BCSP_LINK_NO_RESPONSE,
+    BCSP_LINK_UNRECOGNIZED_RESPONSE,
+};
+
+static enum bcsp_link_result bcsp_link_exchange(struct bcsp_state *state,
+                                                const uint8_t *request,
+                                                const uint8_t *response)
 {
     struct bcsp_frame frame;
+    unsigned int received_before = state->received_bytes;
     for (unsigned int attempt = 0; attempt < BCSP_ATTEMPTS; attempt++) {
         if (!bcsp_send(state, BCSP_LINK, request, 4))
-            return false;
+            return BCSP_LINK_TX_TIMEOUT;
         long deadline = current_tick + BCSP_TIMEOUT;
-        while (bcsp_receive(&frame, deadline)) {
+        while (bcsp_receive(state, &frame, deadline)) {
             const uint8_t *message = frame.bytes + 4;
             if ((frame.bytes[1] & 0x0f) != BCSP_LINK || frame.length != 4)
                 continue;
             if (!memcmp(message, response, 4))
-                return true;
+                return BCSP_LINK_OK;
             if (!memcmp(message, link_sync, 4))
                 bcsp_send(state, BCSP_LINK, link_sync_response, 4);
             else if (!memcmp(message, link_config, 4))
                 bcsp_send(state, BCSP_LINK, link_config_response, 4);
         }
     }
-    return false;
+    if (state->received_bytes == received_before)
+        return BCSP_LINK_NO_RESPONSE;
+    return BCSP_LINK_UNRECOGNIZED_RESPONSE;
 }
 
 static bool csr_write(struct bcsp_state *state, uint16_t varid,
@@ -234,7 +248,7 @@ static bool csr_write(struct bcsp_state *state, uint16_t varid,
         if (!acknowledged && !bcsp_send(state, BCSP_HCI, packet, 4 + words * 2))
             return false;
         long deadline = current_tick + BCSP_TIMEOUT;
-        while (bcsp_receive(&frame, deadline)) {
+        while (bcsp_receive(state, &frame, deadline)) {
             uint8_t flags = frame.bytes[0];
             if (((flags >> 3) & 7) == next_tx)
                 acknowledged = true;
@@ -308,12 +322,22 @@ const char *erosqnative_csr8811_boot(void)
     struct bcsp_state state = {0};
     uart_set_parity(PORT_UART0, UART_PARITY_EVEN);
     uart_set_flow_control(PORT_UART0, false);
-    bool linked = bcsp_link_exchange(&state, link_sync, link_sync_response) &&
-        bcsp_link_exchange(&state, link_config, link_config_response);
-    bool loaded = linked && csr_load_psram(&state, fd);
+    enum bcsp_link_result sync = bcsp_link_exchange(&state, link_sync,
+                                                    link_sync_response);
+    const char *error = NULL;
+    if (sync == BCSP_LINK_TX_TIMEOUT)
+        error = "CSR8811: UART transmit timeout";
+    else if (sync == BCSP_LINK_NO_RESPONSE)
+        error = "CSR8811: SYNC no UART reply";
+    else if (sync == BCSP_LINK_UNRECOGNIZED_RESPONSE)
+        error = "CSR8811: SYNC invalid UART reply";
+    else if (bcsp_link_exchange(&state, link_config, link_config_response) != BCSP_LINK_OK)
+        error = "CSR8811: CONFIG handshake failed";
+
+    bool loaded = !error && csr_load_psram(&state, fd);
     close(fd);
-    if (!linked)
-        return "Bluetooth: CSR8811 link timed out";
+    if (error)
+        return error;
     if (!loaded)
         return "Bluetooth: CSR8811 setup failed";
     /* Some controllers reset before transmitting the final BCSP ACK. */

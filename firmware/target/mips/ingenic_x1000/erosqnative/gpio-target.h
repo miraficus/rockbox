@@ -136,6 +136,8 @@ DEFINE_GPIO(BTN_POWER_HW1,          GPIO_PB(7),     GPIOF_INPUT)
 /**********************/
 // GPIO 83 --> port C, pin 19
 DEFINE_GPIO(BT_REG_ON_HW1,          GPIO_PC(19),    GPIOF_OUTPUT(0))
+/* RTC clock output for the CSR8811, enabled only while Bluetooth runs. */
+DEFINE_GPIO(BT_CLK32K_HW3,         GPIO_PB(26),    GPIOF_INPUT)
 
 /************/
 /* LCD      */
