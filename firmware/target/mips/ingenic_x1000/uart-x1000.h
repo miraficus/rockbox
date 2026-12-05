@@ -48,6 +48,8 @@ extern size_t uart_rx(uart_port_t port, uint8_t *buf, size_t len);
  * of bytes received, which may be zero. */
 extern size_t uart_rx_timeout(uart_port_t port, uint8_t *buf, size_t len,
                               int timeout);
+/* Try one direct FIFO read before any interrupt-driven reader is started. */
+extern bool uart_rx_polled(uart_port_t port, uint8_t *byte, uint8_t *line_status);
 extern bool uart_pending_rx(uart_port_t port);
 extern void uart_set_baud(uart_port_t port, int baud);
 extern void uart_set_parity(uart_port_t port, uart_parity_t parity);

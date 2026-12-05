@@ -22,9 +22,12 @@
 #include "fcntl.h"
 #include "file.h"
 #include "kernel.h"
+#include "thread.h"
 #include "uart-x1000.h"
 
 #define CSR_PS_FILE ROCKBOX_DIR "/fw/erosqnative_hw3.psr.bin"
+#define CSR_TRACE_FILE ROCKBOX_DIR "/csr8811.log"
+#define CSR_TRACE_BYTES 96
 #define BCSP_LINK 1
 #define BCSP_HCI 5
 #define BCSP_CRC 0x40
@@ -43,11 +46,20 @@ static const uint8_t link_sync_response[] = {0xac, 0xaf, 0xef, 0xee};
 static const uint8_t link_config[] = {0xad, 0xef, 0xac, 0xed};
 static const uint8_t link_config_response[] = {0xde, 0xad, 0xd0, 0xd0};
 
+struct csr_trace {
+    unsigned int length;
+    uint8_t bytes[CSR_TRACE_BYTES];
+    uint8_t line_status[CSR_TRACE_BYTES];
+    const char *phase;
+    const char *result;
+};
+
 struct bcsp_state {
     uint8_t tx_seq;
     uint8_t rx_seq;
     uint16_t command_seq;
     unsigned int received_bytes;
+    struct csr_trace *trace;
 };
 
 struct bcsp_frame {
@@ -151,22 +163,28 @@ static bool bcsp_receive(struct bcsp_state *state, struct bcsp_frame *frame,
                          long deadline)
 {
     size_t size = 0;
-    bool in_frame = false;
     bool escaped = false;
-    long remaining;
-    while ((remaining = deadline - current_tick) > 0) {
-        uint8_t byte;
-        if (!uart_rx_timeout(PORT_UART0, &byte, 1, remaining))
-            return false;
+    bool discard = false;
+    while (current_tick - deadline < 0) {
+        uint8_t byte, line_status;
+        if (!uart_rx_polled(PORT_UART0, &byte, &line_status)) {
+            yield();
+            continue;
+        }
         state->received_bytes++;
+        if (state->trace && state->trace->length < CSR_TRACE_BYTES) {
+            unsigned int index = state->trace->length++;
+            state->trace->bytes[index] = byte;
+            state->trace->line_status[index] = line_status;
+        }
 
         if (byte == BCSP_DELIMITER) {
-            if (in_frame && !escaped && bcsp_validate(frame, size))
+            if (!discard && !escaped && bcsp_validate(frame, size))
                 return true;
-            in_frame = true;
             escaped = false;
+            discard = false;
             size = 0;
-        } else if (in_frame) {
+        } else if (!discard) {
             if (escaped) {
                 escaped = false;
                 if (byte == 0xdc)
@@ -174,7 +192,7 @@ static bool bcsp_receive(struct bcsp_state *state, struct bcsp_frame *frame,
                 else if (byte == 0xdd)
                     byte = BCSP_ESCAPE;
                 else {
-                    in_frame = false;
+                    discard = true;
                     continue;
                 }
             } else if (byte == BCSP_ESCAPE) {
@@ -185,7 +203,7 @@ static bool bcsp_receive(struct bcsp_state *state, struct bcsp_frame *frame,
             if (size < sizeof(frame->bytes))
                 frame->bytes[size++] = byte;
             else
-                in_frame = false;
+                discard = true;
         }
     }
     return false;
@@ -312,6 +330,50 @@ static bool csr_probe_h4(void)
         !memcmp(response, reset_complete, sizeof(response));
 }
 
+static const char *csr_establish_link(struct bcsp_state *state,
+                                      struct csr_trace *trace,
+                                      uart_parity_t parity)
+{
+    struct bcsp_state initial = { .trace = trace };
+    *state = initial;
+    uart_set_parity(PORT_UART0, parity);
+
+    enum bcsp_link_result sync = bcsp_link_exchange(state, link_sync,
+                                                    link_sync_response);
+    if (sync == BCSP_LINK_TX_TIMEOUT)
+        return "CSR8811: UART transmit timeout";
+    if (sync == BCSP_LINK_NO_RESPONSE)
+        return "CSR8811: SYNC no UART reply";
+    if (sync == BCSP_LINK_UNRECOGNIZED_RESPONSE)
+        return "CSR8811: SYNC invalid UART reply";
+    if (bcsp_link_exchange(state, link_config, link_config_response) != BCSP_LINK_OK)
+        return "CSR8811: CONFIG handshake failed";
+    return NULL;
+}
+
+static void csr_save_trace(const struct csr_trace *traces, unsigned int count,
+                            const char *result)
+{
+    int fd = open(CSR_TRACE_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return;
+
+    fdprintf(fd, "F20 HW3 CSR8811, 115200 baud. RX byte:line status in hex.\n");
+    fdprintf(fd, "Status bits: 80 FIFO error, 10 break, 08 framing, 04 parity, 02 overrun.\n");
+    for (unsigned int i = 0; i < count; i++) {
+        const struct csr_trace *trace = &traces[i];
+        fdprintf(fd, "%s: %s (%u sampled bytes)\n", trace->phase,
+                 trace->result ? trace->result : "link established", trace->length);
+        for (unsigned int j = 0; j < trace->length; j++) {
+            fdprintf(fd, "%02x:%02x%s", trace->bytes[j], trace->line_status[j],
+                     j % 8 == 7 ? "\n" : " ");
+        }
+        fdprintf(fd, "\n");
+    }
+    fdprintf(fd, "%s\n", result ? result : "CSR8811: HCI Reset acknowledged");
+    close(fd);
+}
+
 /* UART0 is already powered and configured for 115200 baud. */
 const char *erosqnative_csr8811_boot(void)
 {
@@ -319,33 +381,37 @@ const char *erosqnative_csr8811_boot(void)
     if (fd < 0)
         return "Bluetooth: missing HW3 chip settings";
 
-    struct bcsp_state state = {0};
-    uart_set_parity(PORT_UART0, UART_PARITY_EVEN);
+    struct csr_trace traces[2] = {
+        { .phase = "BCSP 8E1 (stock firmware settings)" },
+        { .phase = "BCSP 8N1 (fallback)" },
+    };
+    unsigned int trace_count = 1;
+    struct bcsp_state state;
     uart_set_flow_control(PORT_UART0, false);
-    enum bcsp_link_result sync = bcsp_link_exchange(&state, link_sync,
-                                                    link_sync_response);
-    const char *error = NULL;
-    if (sync == BCSP_LINK_TX_TIMEOUT)
-        error = "CSR8811: UART transmit timeout";
-    else if (sync == BCSP_LINK_NO_RESPONSE)
-        error = "CSR8811: SYNC no UART reply";
-    else if (sync == BCSP_LINK_UNRECOGNIZED_RESPONSE)
-        error = "CSR8811: SYNC invalid UART reply";
-    else if (bcsp_link_exchange(&state, link_config, link_config_response) != BCSP_LINK_OK)
-        error = "CSR8811: CONFIG handshake failed";
+    traces[0].result = csr_establish_link(&state, &traces[0], UART_PARITY_EVEN);
+    const char *error = traces[0].result;
+    if (error) {
+        trace_count++;
+        traces[1].result = csr_establish_link(&state, &traces[1], UART_PARITY_NONE);
+        error = traces[1].result;
+    }
 
-    bool loaded = !error && csr_load_psram(&state, fd);
+    state.trace = NULL;
+    if (!error && !csr_load_psram(&state, fd))
+        error = "Bluetooth: CSR8811 setup failed";
     close(fd);
-    if (error)
-        return error;
-    if (!loaded)
-        return "Bluetooth: CSR8811 setup failed";
-    /* Some controllers reset before transmitting the final BCSP ACK. */
-    csr_write(&state, CSR_VARID_WARM_RESET, NULL, 0);
-    sleep(HZ / 5);
-    uart_set_parity(PORT_UART0, UART_PARITY_NONE);
-    uart_set_baud(PORT_UART0, 3000000);
-    uart_set_flow_control(PORT_UART0, true);
 
-    return csr_probe_h4() ? NULL : "Bluetooth: CSR8811 HCI reset failed";
+    if (!error) {
+        /* Some controllers reset before transmitting the final BCSP ACK. */
+        csr_write(&state, CSR_VARID_WARM_RESET, NULL, 0);
+        sleep(HZ / 5);
+        uart_set_parity(PORT_UART0, UART_PARITY_NONE);
+        uart_set_baud(PORT_UART0, 3000000);
+        uart_set_flow_control(PORT_UART0, true);
+        if (!csr_probe_h4())
+            error = "Bluetooth: CSR8811 HCI reset failed";
+    }
+
+    csr_save_trace(traces, trace_count, error);
+    return error;
 }

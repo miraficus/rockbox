@@ -254,6 +254,17 @@ size_t uart_rx_timeout(uart_port_t port, uint8_t *buf, size_t len,
     return len - rem;
 }
 
+bool uart_rx_polled(uart_port_t port, uint8_t *byte, uint8_t *line_status)
+{
+    uint8_t status = jz_read(UART_ULSR(port));
+    if (!(status & BM_UART_ULSR_DRY))
+        return false;
+
+    *line_status = status;
+    *byte = jz_read(UART_URBR(port));
+    return true;
+}
+
 bool uart_pending_rx(uart_port_t port) {
     return jz_read(UART_URCR(port)) > 0;
 }
