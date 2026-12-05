@@ -199,7 +199,7 @@ void bluetooth_hci_task(void)
     }
 }
 
-void bt_hci_enable(void)
+const char *bt_hci_enable(void)
 {
     controller_fd = socket(PF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI);
     struct sockaddr_hci addr;
@@ -224,6 +224,7 @@ void bt_hci_enable(void)
     };
     esp_bluedroid_attach_hci_driver(&operations);
     create_thread(bluetooth_hci_task, hci_stack, (DEFAULT_STACK_SIZE + HCI_RECV_BUF_SIZE), 0, "bt_hci" IF_PRIO(, PRIORITY_BLUETOOTH));
+    return NULL;
 }
 
 void bt_hci_disable(void)

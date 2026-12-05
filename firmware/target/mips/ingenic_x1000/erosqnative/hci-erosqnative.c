@@ -33,6 +33,8 @@
 #include "uart-x1000.h"
 #include "semaphore.h"
 
+const char *erosqnative_csr8811_boot(void);
+
 #ifdef BT_DEBUG_PCAP
 #include "mutex.h"
 #include "tick.h"
@@ -95,7 +97,7 @@ size_t hci_recv_uart(uint8_t *data, size_t len) {
             while (recvd < 5) {
                 recvd += uart_rx(PORT_UART0, recvd + data, 5 - recvd);
             }
-            expected = ((((size_t) data[3]) & 0xFF) | ((((size_t) data[4]) << 8) & 0xFF)) + 5;
+            expected = ((size_t)data[3] | ((size_t)data[4] << 8)) + 5;
         } else if (data[0] == 0x03) {
             if (len < 4) {
                 panicf("hci recv buffer too small, got %u but wanted at least 4", len);
@@ -119,7 +121,7 @@ size_t hci_recv_uart(uint8_t *data, size_t len) {
             while (recvd < 5) {
                 recvd += uart_rx(PORT_UART0, recvd + data, 5 - recvd);
             }
-            expected = ((((size_t) data[3]) & 0xFF) | ((((size_t) data[4]) << 8) & 0xFF)) + 5;
+            expected = ((size_t)data[3] | ((size_t)data[4] << 8)) + 5;
         } else {
             // Unknown frame type.
             // Panic.
@@ -188,30 +190,9 @@ void bluetooth_hci_task(void)
     }
 }
 
-void bt_hci_enable(void)
+static void hci_start_hw4(int hcd_file)
 {
     uint8_t buf[HCI_RECV_BUF_SIZE];
-
-    if (device_data.hw_rev != 4) {
-        panicf("hci not implemented for hw rev %d", device_data.hw_rev);
-        return;
-    }
-
-    int hcd_file = open(ROCKBOX_DIR "/fw/erosqnative_hw4.hcd", O_RDONLY);
-
-    if (hcd_file < 0) {
-        panicf("Failed to open " ROCKBOX_DIR "/fw/erosqnative_hw4.hcd");
-        return;
-    }
-
-#ifdef BT_DEBUG_PCAP
-    hci_log_fd = open("/hci_log.pcap", O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    write(hci_log_fd, (uint8_t[]){0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xc9, 0x00, 0x00, 0x00}, 24);
-    mutex_init(&hci_log_mutex);
-#endif
-
-    uart_init(PORT_UART0, 115200);
-    gpio_set_level(GPIO_BT_REG_ON_HW4, 1);
 
     // HCI_Reset
     hci_send_uart((uint8_t[]){0x01, 0x03, 0x0c, 0x00}, 4);
@@ -243,6 +224,47 @@ void bt_hci_enable(void)
     hci_recv_uart(buf, HCI_RECV_BUF_SIZE);
 
     uart_set_baud(PORT_UART0, 3000000);
+}
+
+static void hci_power(bool enabled)
+{
+    if (device_data.hw_rev == 3)
+        gpio_set_level(GPIO_BT_REG_ON_HW1, enabled);
+    else
+        gpio_set_level(GPIO_BT_REG_ON_HW4, enabled);
+}
+
+const char *bt_hci_enable(void)
+{
+    if (device_data.hw_rev != 3 && device_data.hw_rev != 4)
+        return "Bluetooth: unsupported hardware revision";
+
+    int hcd_file = -1;
+    if (device_data.hw_rev == 4) {
+        hcd_file = open(ROCKBOX_DIR "/fw/erosqnative_hw4.hcd", O_RDONLY);
+        if (hcd_file < 0)
+            return "Bluetooth: missing HW4 chip firmware";
+    }
+
+    uart_init(PORT_UART0, 115200);
+    hci_power(true);
+    if (device_data.hw_rev == 3) {
+        sleep(HZ / 10);
+        const char *error = erosqnative_csr8811_boot();
+        if (error) {
+            hci_power(false);
+            uart_deinit(PORT_UART0);
+            return error;
+        }
+    } else {
+        hci_start_hw4(hcd_file);
+    }
+
+#ifdef BT_DEBUG_PCAP
+    hci_log_fd = open("/hci_log.pcap", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    write(hci_log_fd, (uint8_t[]){0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xc9, 0x00, 0x00, 0x00}, 24);
+    mutex_init(&hci_log_mutex);
+#endif
 
     hci_callbacks = NULL;
     semaphore_init(&hci_callbacks_sem, 1, 0);
@@ -254,12 +276,13 @@ void bt_hci_enable(void)
     };
     esp_bluedroid_attach_hci_driver(&operations);
     create_thread(bluetooth_hci_task, hci_stack, HCI_STACK_SIZE, 0, "bt_hci" IF_PRIO(, PRIORITY_BLUETOOTH));
+    return NULL;
 }
 
 void bt_hci_disable(void)
 {
     uart_deinit(PORT_UART0);
-    gpio_set_level(GPIO_BT_REG_ON_HW4, 0);
+    hci_power(false);
 #ifdef BT_DEBUG_PCAP
     int old_fd = hci_log_fd;
     hci_log_fd = -1;

@@ -64,12 +64,16 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param);
 static void bt_app_avrc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param);
 static void bt_app_avrc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param);
 
-void bluetooth_enable_discover(void)
+static bool bluetooth_enable_discover(void)
 {
     esp_err_t ret;
     if (esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_ENABLED) {
         splashf(0, "Enabling bluetooth...");
-        bt_hci_enable();
+        const char *error = bt_hci_enable();
+        if (error) {
+            splashf(HZ * 3, "%s", error);
+            return false;
+        }
         esp_bluedroid_config_t cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
         cfg.sc_en = true;
         if ((ret = esp_bluedroid_init_with_cfg(&cfg)) != ESP_OK) {
@@ -176,6 +180,7 @@ void bluetooth_enable_discover(void)
     if ((ret = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 5, 0)) != ESP_OK) {
         panicf("%s start discovery failed: %d", __func__, ret);
     }
+    return true;
 }
 
 int bt_action_callback(int action, struct gui_synclist *lists)
@@ -239,7 +244,8 @@ bool bt_scan(void)
     struct simplelist_info info;
 
 
-    bluetooth_enable_discover();
+    if (!bluetooth_enable_discover())
+        return false;
     int size = 0;
     while (bt_entries[size].valid && size < BT_MAX_ENTRIES) {
         size++;

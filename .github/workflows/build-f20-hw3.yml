@@ -1,0 +1,81 @@
+name: Build Rockbox for Surfans F20 HW3
+
+on:
+  push:
+    branches: [f20-hw3-bluetooth]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texinfo automake autoconf libtool libtool-bin flex bison \
+            libgmp-dev libmpfr-dev libmpc-dev zip python3-venv
+
+      - name: Restore MIPS toolchain
+        id: toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/rbdev
+          key: mipsel-elf-ubuntu24-${{ hashFiles('tools/rockboxdev.sh', 'tools/toolchain-patches/**') }}
+
+      - name: Build MIPS toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          RBDEV_PREFIX="$HOME/rbdev" \
+          RBDEV_DOWNLOAD="$RUNNER_TEMP/rbdev-downloads" \
+          RBDEV_BUILD="$RUNNER_TEMP/rbdev-build" \
+          GNU_MIRROR=https://ftp.gnu.org/gnu \
+          MAKEFLAGS="-j$(nproc)" \
+          bash tools/rockboxdev.sh --target=i
+
+      - name: Save MIPS toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/rbdev
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+      - name: Prepare CSR8811 settings from the public F20 HW3 dump
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output f20-hw3-flash.img \
+            https://github.com/eqvaldi/Ingenic-Flash-DUMP/releases/download/SurfansF20-3.3/flash.img
+          echo 'a0904063adaf9fbb7e452ed14a0dc82d1755bd29ab21303fedf31ff54794de7d  f20-hw3-flash.img' | sha256sum --check
+          python3 -m venv ubi-tools
+          ubi-tools/bin/pip install ubi-reader==0.8.16
+          ubi-tools/bin/ubireader_extract_files -s 16777216 -p 131072 -o hw3-root f20-hw3-flash.img
+          python3 "$GITHUB_WORKSPACE/tools/csr8811-psr.py" hw3-root/0/rootfs/etc/csr8811.psr \
+            "$GITHUB_WORKSPACE/device_fw/erosqnative/erosqnative_hw3.psr.bin"
+
+      - name: Build and verify the SD card ZIP
+        run: |
+          export PATH="$HOME/rbdev/bin:$PATH"
+          sudo ln -s "$GITHUB_WORKSPACE" /rb
+          mkdir /rb/build
+          cd /rb/build
+          ../tools/configure --target=erosqnative --type=n
+          make -j"$(nproc)"
+          make zip
+          unzip -tq rockbox.zip
+          unzip -Z1 rockbox.zip | grep -Fx '.rockbox/rockbox.erosq'
+          unzip -Z1 rockbox.zip | grep -Fx '.rockbox/fw/erosqnative_hw3.psr.bin'
+          mv rockbox.zip "rockbox-f20-hw3-${GITHUB_SHA:0:10}.zip"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: rockbox-f20-hw3
+          path: build/rockbox-f20-hw3-*.zip
+          if-no-files-found: error
+          retention-days: 30

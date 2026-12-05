@@ -23,8 +23,8 @@
 #define BT_HCI_H
 
 // Enables and registers the HCI driver for the target.
-// Can spawn up to one thread for this.
-void bt_hci_enable(void);
+// Returns NULL on success or an error message. Can spawn up to one thread.
+const char *bt_hci_enable(void);
 
 // Disables the HCI driver for the target.
 // If bt_hci_enable spawned any threads, they must exit now.

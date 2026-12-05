@@ -1914,6 +1914,7 @@ target/mips/ingenic_x1000/sdmmc-x1000-common.c
 target/mips/ingenic/spl-nand-ingenic.c
 #ifndef BOOTLOADER
 target/mips/ingenic_x1000/erosqnative/hci-erosqnative.c
+target/mips/ingenic_x1000/erosqnative/csr8811-erosqnative.c
 #endif /* BOOTLOADER */
 #endif /* EROS_QN */
 
