@@ -249,6 +249,11 @@ static void hci_power(bool enabled)
     }
 }
 
+unsigned int bt_hci_sbc_bitrate_limit(void)
+{
+    return device_data.hw_rev == 3 ? 229 : 0;
+}
+
 const char *bt_hci_enable(void)
 {
     if (device_data.hw_rev != 3 && device_data.hw_rev != 4)

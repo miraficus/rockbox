@@ -31,4 +31,7 @@ const char *bt_hci_enable(void);
 // Guaranteed to be called after Bluedroid deinit.
 void bt_hci_disable(void);
 
+/* Preferred SBC bitrate limit in kbit/s, or zero for the codec default. */
+unsigned int bt_hci_sbc_bitrate_limit(void);
+
 #endif

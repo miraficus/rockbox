@@ -22,6 +22,7 @@
 #include "tick.h"
 #include "bluetooth/codecs.h"
 #include "bluetooth/bt.h"
+#include "bt_hci.h"
 #include "stack/a2d_sbc.h"
 #include "stack/avdt_api.h"
 
@@ -608,14 +609,10 @@ static uint8_t calculate_max_frames_per_packet(void) {
 }
 
 static uint16_t a2dp_sbc_source_rate(void) {
-  uint16_t rate = A2DP_SBC_DEFAULT_BITRATE;
-
-  /* restrict bitrate if a2dp link is non-edr */
-  if (!a2dp_sbc_encoder_cb.peer_is_edr) {
-    rate = A2DP_SBC_NON_EDR_MAX_RATE;
-  }
-
-  return rate;
+  uint16_t rate = a2dp_sbc_encoder_cb.peer_is_edr ?
+                  A2DP_SBC_DEFAULT_BITRATE : A2DP_SBC_NON_EDR_MAX_RATE;
+  unsigned int limit = bt_hci_sbc_bitrate_limit();
+  return limit && limit < rate ? limit : rate;
 }
 
 static uint32_t a2dp_sbc_frame_length(void) {
@@ -705,7 +702,9 @@ static void sbc_set_freq(uint32_t freq, esp_a2d_mcc_t *pref_mcc) {
 }
 
 static void sbc_debug_info(char * buffer, size_t buffer_len) {
-  snprintf(buffer, buffer_len, "bitpool %d sampr %d", a2dp_sbc_encoder_cb.sbc_encoder_params.s16BitPool, a2dp_sbc_encoder_cb.sbc_encoder_params.s16SamplingFreq);
+  snprintf(buffer, buffer_len, "pool %d MTU %u",
+           a2dp_sbc_encoder_cb.sbc_encoder_params.s16BitPool,
+           (unsigned int)a2dp_sbc_encoder_cb.TxAaMtuSize);
 }
 
 struct a2dp_codec a2dp_codec_sbc = {

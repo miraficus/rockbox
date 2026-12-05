@@ -199,6 +199,11 @@ void bluetooth_hci_task(void)
     }
 }
 
+unsigned int bt_hci_sbc_bitrate_limit(void)
+{
+    return 0;
+}
+
 const char *bt_hci_enable(void)
 {
     controller_fd = socket(PF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI);
