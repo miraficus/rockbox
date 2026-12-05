@@ -22,6 +22,7 @@
 #include "fcntl.h"
 #include "file.h"
 #include "kernel.h"
+#include "system.h"
 #include "thread.h"
 #include "uart-x1000.h"
 
@@ -159,6 +160,15 @@ static bool bcsp_validate(struct bcsp_frame *frame, size_t size)
     return true;
 }
 
+static void csr_trace_byte(struct csr_trace *trace, uint8_t byte, uint8_t status)
+{
+    if (trace && trace->length < CSR_TRACE_BYTES) {
+        unsigned int i = trace->length++;
+        trace->bytes[i] = byte;
+        trace->line_status[i] = status;
+    }
+}
+
 static bool bcsp_receive(struct bcsp_state *state, struct bcsp_frame *frame,
                          long deadline)
 {
@@ -172,11 +182,7 @@ static bool bcsp_receive(struct bcsp_state *state, struct bcsp_frame *frame,
             continue;
         }
         state->received_bytes++;
-        if (state->trace && state->trace->length < CSR_TRACE_BYTES) {
-            unsigned int index = state->trace->length++;
-            state->trace->bytes[index] = byte;
-            state->trace->line_status[index] = line_status;
-        }
+        csr_trace_byte(state->trace, byte, line_status);
 
         if (byte == BCSP_DELIMITER) {
             if (!discard && !escaped && bcsp_validate(frame, size))
@@ -280,7 +286,8 @@ static bool csr_write(struct bcsp_state *state, uint16_t varid,
     struct bcsp_frame frame;
     uint8_t next_tx = (state->tx_seq + 1) & 7;
     bool acknowledged = false;
-    for (unsigned int attempt = 0; attempt < BCSP_ATTEMPTS; attempt++) {
+    unsigned int attempts = varid == CSR_VARID_WARM_RESET ? 1 : BCSP_ATTEMPTS;
+    for (unsigned int attempt = 0; attempt < attempts; attempt++) {
         if (!acknowledged && !bcsp_send(state, BCSP_HCI, packet, 4 + words * 2))
             return false;
         long deadline = current_tick + BCSP_TIMEOUT;
@@ -333,19 +340,48 @@ static bool csr_load_psram(struct bcsp_state *state, int fd)
     return bytes == 0 && loaded > 0;
 }
 
-static bool csr_probe_h4(void)
+static const char *csr_probe_h4(struct csr_trace *trace)
 {
     const uint8_t reset[] = {0x01, 0x03, 0x0c, 0x00};
-    const uint8_t reset_complete[] = {0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00};
-    uint8_t response[sizeof(reset_complete)];
-    /* Discard bytes buffered at the old UART speed. */
-    if (uart_pending_rx(PORT_UART0))
-        uart_rx_timeout(PORT_UART0, response, sizeof(response), 1);
+    uint8_t byte, status;
+    /* Discard stale BCSP and boot bytes already in the receive FIFO. */
+    long deadline = current_tick + BCSP_TIMEOUT;
+    while (TIME_BEFORE(current_tick, deadline) &&
+           uart_rx_polled(PORT_UART0, &byte, &status))
+        ;
 
-    return uart_tx_timeout(PORT_UART0, reset, sizeof(reset), BCSP_TIMEOUT) &&
-        uart_rx_timeout(PORT_UART0, response, sizeof(response), BCSP_TIMEOUT) ==
-            sizeof(response) &&
-        !memcmp(response, reset_complete, sizeof(response));
+    if (!uart_tx_timeout(PORT_UART0, reset, sizeof(reset), HZ))
+        return "CSR8811: H4 UART TX timeout";
+
+    /* Read whole events across FIFO arrivals. Other startup events may
+     * precede Command Complete. The command credit is controller-defined. */
+    unsigned int pos = 0;
+    uint8_t code = 0, length = 0, params[4];
+    deadline = current_tick + 2 * HZ;
+    while (TIME_BEFORE(current_tick, deadline)) {
+        if (!uart_rx_polled(PORT_UART0, &byte, &status)) {
+            yield();
+            continue;
+        }
+        csr_trace_byte(trace, byte, status);
+        if (pos == 0 && byte != 0x04)
+            continue;
+        if (pos == 1)
+            code = byte;
+        else if (pos == 2)
+            length = byte;
+        else if (pos >= 3 && pos < 3 + sizeof(params))
+            params[pos - 3] = byte;
+        pos++;
+        if (pos >= 3 && pos == 3u + length) {
+            if (code == 0x0e && length == sizeof(params) &&
+                get_le16(params + 1) == 0x0c03)
+                return params[3] ? "CSR8811: H4 reset rejected" : NULL;
+            pos = 0;
+        }
+    }
+    return trace->length ? "CSR8811: H4 reset reply missing" :
+        "CSR8811: H4 no UART reply";
 }
 
 static const char *csr_establish_link(struct bcsp_state *state,
@@ -366,7 +402,7 @@ static void csr_save_trace(const struct csr_trace *traces, unsigned int count,
     if (fd < 0)
         return;
 
-    fdprintf(fd, "F20 HW3 CSR8811, 115200 baud. RX byte:line status in hex.\n");
+    fdprintf(fd, "F20 HW3 CSR8811, startup trace. RX byte:line status in hex.\n");
     fdprintf(fd, "Status bits: 80 FIFO error, 10 break, 08 framing, 04 parity, 02 overrun.\n");
     for (unsigned int i = 0; i < count; i++) {
         const struct csr_trace *trace = &traces[i];
@@ -389,9 +425,9 @@ const char *erosqnative_csr8811_boot(void)
     if (fd < 0)
         return "Bluetooth: missing HW3 chip settings";
 
-    struct csr_trace traces[2] = {
-        { .phase = "BCSP 8E1 (stock firmware settings)" },
-        { .phase = "BCSP 8N1 (fallback)" },
+    struct csr_trace traces[3] = {
+        { .phase = "BCSP 115200 8E1" },
+        { .phase = "BCSP 115200 8N1 (fallback)" },
     };
     unsigned int trace_count = 1;
     struct bcsp_state state;
@@ -412,13 +448,16 @@ const char *erosqnative_csr8811_boot(void)
 
     if (!error) {
         /* Some controllers reset before transmitting the final BCSP ACK. */
-        csr_write(&state, CSR_VARID_WARM_RESET, NULL, 0);
-        sleep(HZ / 5);
+        bool reset_ack = csr_write(&state, CSR_VARID_WARM_RESET, NULL, 0);
         uart_set_parity(PORT_UART0, UART_PARITY_NONE);
         uart_set_baud(PORT_UART0, 3000000);
         uart_set_flow_control(PORT_UART0, true);
-        if (!csr_probe_h4())
-            error = "Bluetooth: CSR8811 HCI reset failed";
+        sleep(HZ);
+        struct csr_trace *h4 = &traces[trace_count++];
+        h4->phase = reset_ack ? "H4 3000000 8N1 RTS/CTS (warm reset ACK)" :
+            "H4 3000000 8N1 RTS/CTS (no warm reset ACK)";
+        error = csr_probe_h4(h4);
+        h4->result = error ? error : "HCI Reset acknowledged";
     }
 
     csr_save_trace(traces, trace_count, error);
