@@ -38,6 +38,9 @@
 #include "talk.h"
 #include "audio.h"
 #include "shortcuts.h"
+#ifdef HAVE_BLUETOOTH
+#include "bluetooth/bt.h"
+#endif
 
 #ifdef HAVE_HOTSWAP
 #include "storage.h"
@@ -543,6 +546,16 @@ MENUITEM_RETURNVALUE(playlists, ID2P(LANG_PLAYLISTS), GO_TO_PLAYLISTS_SCREEN,
 MENUITEM_RETURNVALUE(system_menu_, ID2P(LANG_SYSTEM), GO_TO_SYSTEM_SCREEN,
                      NULL, Icon_System_menu);
 
+#ifdef HAVE_BLUETOOTH
+static int open_bluetooth_menu(void)
+{
+    return bt_scan() ? MENU_ATTACHED_USB : 0;
+}
+
+MENUITEM_FUNCTION(bluetooth_menu, MENU_FUNC_CHECK_RETVAL, ID2P(LANG_BLUETOOTH),
+                  open_bluetooth_menu, NULL, Icon_NOICON);
+#endif
+
 struct menu_item_ex root_menu_;
 static struct menu_callback_with_desc root_menu_desc = {
         item_callback, ID2P(LANG_ROCKBOX_TITLE), Icon_Rockbox };
@@ -566,8 +579,17 @@ static struct menu_table menu_table[] = {
     { "plugins", &rocks_browser },
     { "system_menu", &system_menu_ },
     { "shortcuts", &shortcut_menu },
+#ifdef HAVE_BLUETOOTH
+    /* Optional entries follow the default menu. */
+    { "bluetooth", &bluetooth_menu },
+#endif
 };
 #define MAX_MENU_ITEMS (sizeof(menu_table) / sizeof(struct menu_table))
+#ifdef HAVE_BLUETOOTH
+#define DEFAULT_MENU_ITEMS (MAX_MENU_ITEMS - 1)
+#else
+#define DEFAULT_MENU_ITEMS MAX_MENU_ITEMS
+#endif
 static struct menu_item_ex *root_menu__[MAX_MENU_ITEMS];
 
 struct menu_table *root_menu_get_options(int *nb_options)
@@ -650,11 +672,11 @@ void root_menu_set_default(void* setting, void* defaultval)
     root_menu_.submenus = (const struct menu_item_ex **)&root_menu__;
     root_menu_.callback_and_desc = &root_menu_desc;
 
-    for (i=0; i<MAX_MENU_ITEMS; i++)
+    for (i=0; i<DEFAULT_MENU_ITEMS; i++)
     {
         root_menu__[i] = (struct menu_item_ex *)menu_table[i].item;
     }
-    root_menu_.flags |= MENU_ITEM_COUNT(MAX_MENU_ITEMS);
+    root_menu_.flags |= MENU_ITEM_COUNT(DEFAULT_MENU_ITEMS);
     *(bool*)setting = false;
 }
 
@@ -695,7 +717,7 @@ static int item_callback(int action,
 static int get_selection(int last_screen)
 {
     int i;
-    int len = ARRAYLEN(root_menu__);
+    int len = MENU_GET_COUNT(root_menu_.flags);
     for(i=0; i < len; i++)
     {
         if (((root_menu__[i]->flags&MENU_TYPE_MASK) == MT_RETURN_VALUE) &&
