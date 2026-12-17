@@ -7,6 +7,8 @@
 #include "btc/btc_task.h"
 #include "btc/btc_main.h"
 #include "btc/btc_dm.h"
+#include "btc/btc_profile_queue.h"
+#include "btc_av.h"
 #include "osi/future.h"
 #include "esp_err.h"
 #include "btc/btc_config.h"
@@ -40,6 +42,12 @@ static void btc_enable_bluetooth(void)
 
 static void btc_disable_bluetooth(void)
 {
+#if BTC_AV_INCLUDED
+    btc_av_shutdown();
+#endif
+#if BTC_PRF_QUEUE_INCLUDED
+    btc_queue_release();
+#endif
 #if (SMP_INCLUDED)
     btc_config_shut_down();
 #endif

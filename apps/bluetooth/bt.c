@@ -54,6 +54,8 @@ static esp_bd_addr_t bt_peer_addr;
 static volatile esp_a2d_connection_state_t bt_connection_state;
 static volatile bool bt_discovering;
 static volatile bool bt_shutting_down;
+static volatile bool bt_connect_after_discovery;
+static struct semaphore bt_profile_stopped;
 
 static bool prefer_aac;
 static bool aac_setup_pending;
@@ -195,7 +197,8 @@ static bool bluetooth_enable(void)
         }
         esp_bd_addr_t bonded_addrs[BT_MAX_ENTRIES];
         int num_bonded_addrs = BT_MAX_ENTRIES;
-        esp_bt_gap_get_bond_device_list(&num_bonded_addrs, bonded_addrs);
+        if (esp_bt_gap_get_bond_device_list(&num_bonded_addrs, bonded_addrs) != ESP_OK)
+            num_bonded_addrs = 0;
         for (int i = 0; i < num_bonded_addrs; i++) {
             memcpy(bt_entries[i].addr, (bonded_addrs + i), ESP_BD_ADDR_LEN);
             size_t len = BT_MAX_NAME_LEN - 1;
@@ -226,15 +229,21 @@ static void bt_start_discovery(void)
 
 static void bluetooth_disable(void)
 {
+    semaphore_init(&bt_profile_stopped, 1, 0);
     bt_shutting_down = true;
     aac_setup_pending = false;
     retrying_sbc = false;
+    bt_connect_after_discovery = false;
+    splash(0, "Disabling Bluetooth...");
     if (bt_discovering)
         esp_bt_gap_cancel_discovery();
     bt_stop_playback();
     bt_save_volume();
 
-    esp_a2d_source_deinit();
+    /* Source deinit closes an active stream asynchronously. */
+    if (esp_a2d_source_deinit() == ESP_OK &&
+        semaphore_wait(&bt_profile_stopped, 5 * HZ) != OBJ_WAIT_SUCCEEDED)
+        logf("Bluetooth: A2DP shutdown timed out");
     esp_avrc_ct_deinit();
     esp_avrc_tg_deinit();
     if (esp_bluedroid_disable() != ESP_OK || esp_bluedroid_deinit() != ESP_OK) {
@@ -265,19 +274,32 @@ static bool bt_is_current_peer(const uint8_t *addr)
            memcmp(bt_peer_addr, addr, ESP_BD_ADDR_LEN) == 0;
 }
 
+static void bt_connect_peer(void)
+{
+    if (esp_a2d_source_connect(bt_peer_addr) != ESP_OK) {
+        bt_connection_state = ESP_A2D_CONNECTION_STATE_DISCONNECTED;
+        logf("Bluetooth: could not queue connection");
+        button_queue_post(BUTTON_REDRAW, 0);
+    }
+}
+
 static void bt_toggle_peer(bt_list_entry_t *entry)
 {
     switch (bt_connection_state) {
         case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
-            if (bt_discovering)
-                esp_bt_gap_cancel_discovery();
             retrying_sbc = false;
             memcpy(bt_peer_addr, entry->addr, ESP_BD_ADDR_LEN);
             bt_connection_state = ESP_A2D_CONNECTION_STATE_CONNECTING;
-            if (esp_a2d_source_connect(entry->addr) != ESP_OK) {
+            if (bt_discovering) {
+                bt_connect_after_discovery = true;
+                if (esp_bt_gap_cancel_discovery() == ESP_OK)
+                    break;
+                bt_connect_after_discovery = false;
                 bt_connection_state = ESP_A2D_CONNECTION_STATE_DISCONNECTED;
-                splash(HZ, "Bluetooth connection failed");
+                splash(HZ, "Bluetooth search could not stop");
+                break;
             }
+            bt_connect_peer();
             break;
         case ESP_A2D_CONNECTION_STATE_CONNECTED:
             if (!bt_is_current_peer(entry->addr)) {
@@ -303,8 +325,8 @@ static int bt_action_callback(int action, struct gui_synclist *lists)
         if (selected == 0) {
             if (bt_enabled())
                 bluetooth_disable();
-            else if (bluetooth_enable())
-                bt_start_discovery();
+            else
+                bluetooth_enable();
         } else if (selected == 1 && bt_enabled()) {
             if (bt_connection_state == ESP_A2D_CONNECTION_STATE_DISCONNECTED ||
                 bt_connection_state == ESP_A2D_CONNECTION_STATE_CONNECTED)
@@ -423,6 +445,9 @@ static void process_inquiry_scan_result(esp_bt_gap_cb_param_t *param)
 
 static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 {
+    if (bt_shutting_down)
+        return;
+
     switch (event) {
         case ESP_BT_GAP_DISC_RES_EVT:
             logf("gap %d " ESP_BD_ADDR_STR, event, ESP_BD_ADDR_HEX(param->disc_res.bda));
@@ -430,6 +455,10 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
             return;
         case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
             bt_discovering = param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED;
+            if (!bt_discovering && bt_connect_after_discovery) {
+                bt_connect_after_discovery = false;
+                bt_connect_peer();
+            }
             button_queue_post(BUTTON_REDRAW, 0);
             return;
         case ESP_BT_GAP_CFM_REQ_EVT:
@@ -697,8 +726,12 @@ static bool bt_fallback_to_sbc(void)
 }
 
 static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
-    if (bt_shutting_down)
+    if (bt_shutting_down) {
+        if (event == ESP_A2D_PROF_STATE_EVT &&
+            param->a2d_prof_stat.init_state == ESP_A2D_DEINIT_SUCCESS)
+            semaphore_release(&bt_profile_stopped);
         return;
+    }
     switch (event) {
         case ESP_A2D_CONNECTION_STATE_EVT:
             logf("a2d %d %d", event, param->conn_stat.state);

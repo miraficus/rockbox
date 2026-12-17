@@ -524,6 +524,7 @@ static BOOLEAN btc_av_state_opening_handler(btc_sm_event_t event, void *p_data)
         BTC_TRACE_WARNING(" Received  BTA_AV_REJECT_EVT \n");
         btc_report_connection_state(ESP_A2D_CONNECTION_STATE_DISCONNECTED, &(btc_av_cb.peer_bda), 0, 0);
         btc_sm_change_state(btc_av_cb.sm_handle, BTC_AV_STATE_IDLE);
+        btc_queue_advance();
         break;
 
     case BTA_AV_OPEN_EVT: {
@@ -571,7 +572,6 @@ static BOOLEAN btc_av_state_opening_handler(btc_sm_event_t event, void *p_data)
                     param.a2d_report_snk_codec_caps_stat.mtu = mtu;
                     memcpy(&param.a2d_report_snk_codec_caps_stat.mcc, codec_caps, AVDT_CODEC_SIZE);
                     btc_a2d_cb_to_app(ESP_A2D_REPORT_SNK_CODEC_CAPS_EVT, &param);
-                    break;
                 } else {
                     BTC_TRACE_WARNING("No sink capabilities available yet");
                 }
@@ -1292,6 +1292,12 @@ av_init_fail:
 
 static bt_status_t connect_int(bt_bdaddr_t *bd_addr, uint16_t uuid)
 {
+#if A2D_DYNAMIC_MEMORY == TRUE
+    if (btc_av_cb_ptr == NULL)
+        return BT_STATUS_NOT_READY;
+#endif
+    if (btc_av_cb.sm_handle == NULL)
+        return BT_STATUS_NOT_READY;
     btc_av_connect_req_t connect_req;
     memcpy(&connect_req.target_bda, bd_addr, sizeof(bt_bdaddr_t));
     connect_req.uuid = uuid;
@@ -1350,6 +1356,16 @@ static void clean_up(int service_id)
     memset(&param, 0, sizeof(esp_a2d_cb_param_t));
     param.a2d_prof_stat.init_state = ESP_A2D_DEINIT_SUCCESS;
     btc_a2d_cb_to_app(ESP_A2D_PROF_STATE_EVT, &param);
+}
+
+void btc_av_shutdown(void)
+{
+#if A2D_DYNAMIC_MEMORY == TRUE
+    if (btc_av_cb_ptr == NULL)
+        return;
+#endif
+    if (btc_av_cb.sm_handle != NULL)
+        clean_up(btc_av_cb.service_id);
 }
 
 /*******************************************************************************
@@ -1840,7 +1856,11 @@ void btc_a2dp_call_handler(btc_msg_t *msg)
 
 void btc_a2dp_cb_handler(btc_msg_t *msg)
 {
-    btc_sm_dispatch(btc_av_cb.sm_handle, msg->act, (void *)(msg->arg));
+#if A2D_DYNAMIC_MEMORY == TRUE
+    if (btc_av_cb_ptr != NULL)
+#endif
+    if (btc_av_cb.sm_handle != NULL)
+        btc_sm_dispatch(btc_av_cb.sm_handle, msg->act, (void *)(msg->arg));
     btc_av_event_free_data(msg);
 }
 

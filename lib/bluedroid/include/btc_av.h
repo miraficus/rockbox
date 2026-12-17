@@ -177,6 +177,7 @@ void btc_a2dp_src_reg_data_cb(esp_a2d_source_data_cb_t callback);
 *******************************************************************************/
 
 btc_sm_handle_t btc_av_get_sm_handle(void);
+void btc_av_shutdown(void);
 
 /*******************************************************************************
 **
