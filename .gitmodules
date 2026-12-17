@@ -1,0 +1,3 @@
+[submodule "lib/vo-aacenc"]
+	path = lib/vo-aacenc
+	url = https://github.com/mstorsjo/vo-aacenc.git

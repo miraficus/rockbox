@@ -24,6 +24,9 @@ struct a2dp_codec {
 };
 
 extern struct a2dp_codec a2dp_codec_sbc;
+extern struct a2dp_codec a2dp_codec_aac;
+void bt_aac_capabilities(esp_a2d_mcc_t *mcc);
+bool bt_aac_ready(void);
 extern struct a2dp_codec a2dp_codec_ldac;
 extern struct a2dp_codec a2dp_codec_aptx;
 extern struct a2dp_codec a2dp_codec_aptx_hd;

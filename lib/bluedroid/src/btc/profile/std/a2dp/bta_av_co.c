@@ -1248,7 +1248,8 @@ static BOOLEAN bta_av_co_audio_codec_build_config(const UINT8 *p_codec_caps, UIN
         cfg_bit_rate = bta_av_m24_br_info(p_codec_cfg);
         cap_bit_rate = bta_av_m24_br_info(p_codec_caps);
 
-        bta_av_m24_set_br_info(p_codec_cfg, BTA_AV_CO_MIN(cfg_bit_rate, cap_bit_rate));
+        bta_av_m24_set_br_info(p_codec_cfg, cap_bit_rate ?
+                              BTA_AV_CO_MIN(cfg_bit_rate, cap_bit_rate) : cfg_bit_rate);
         p_codec_cfg[BTA_AV_CO_M24_VBR_BR1_OFF] &= (p_codec_caps[BTA_AV_CO_M24_VBR_BR1_OFF] & A2D_M24_IE_VBR_MSK) | ~A2D_M24_IE_VBR_MSK;
 
         APPL_TRACE_EVENT("bta_av_co_audio_codec_build_config bit rate: 0x%u(cfg_br: %u/cap_br: %u, min: %u)", bta_av_m24_br_info(p_codec_cfg), cfg_bit_rate, cap_bit_rate, BTA_AV_CO_MIN(cfg_bit_rate, cap_bit_rate));

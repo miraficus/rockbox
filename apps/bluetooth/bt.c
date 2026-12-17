@@ -55,6 +55,24 @@ static volatile esp_a2d_connection_state_t bt_connection_state;
 static volatile bool bt_discovering;
 static volatile bool bt_shutting_down;
 
+static bool prefer_aac;
+static bool aac_setup_pending;
+static bool retrying_sbc;
+
+bool bt_codec_preference_menu(void)
+{
+    static const struct opt_items options[] = {
+        { "Usual codec order", -1 },
+        { "Prefer AAC (experimental)", -1 },
+    };
+    bool previous = prefer_aac;
+    bool usb = set_option("Bluetooth codec", &prefer_aac, RB_BOOL,
+                          options, ARRAYLEN(options), NULL);
+    if (!usb && prefer_aac != previous)
+        splash(2 * HZ, "Reconnect headphones to apply");
+    return usb;
+}
+
 static bool bt_enabled(void)
 {
     return esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED;
@@ -168,6 +186,10 @@ static bool bluetooth_enable(void)
         if ((ret = esp_a2d_source_register_stream_endpoint(0, &mcc)) != ESP_OK) {
             panicf("%s a2dp register stream endpoint failed: %d", __func__, ret);
         }
+        bt_aac_capabilities(&mcc);
+        if ((ret = esp_a2d_source_register_stream_endpoint(1, &mcc)) != ESP_OK) {
+            panicf("%s AAC endpoint registration failed: %d", __func__, ret);
+        }
         if ((ret = esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE)) != ESP_OK) {
             panicf("%s set scan mode failed: %d", __func__, ret);
         }
@@ -205,6 +227,8 @@ static void bt_start_discovery(void)
 static void bluetooth_disable(void)
 {
     bt_shutting_down = true;
+    aac_setup_pending = false;
+    retrying_sbc = false;
     if (bt_discovering)
         esp_bt_gap_cancel_discovery();
     bt_stop_playback();
@@ -247,6 +271,7 @@ static void bt_toggle_peer(bt_list_entry_t *entry)
         case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
             if (bt_discovering)
                 esp_bt_gap_cancel_discovery();
+            retrying_sbc = false;
             memcpy(bt_peer_addr, entry->addr, ESP_BD_ADDR_LEN);
             bt_connection_state = ESP_A2D_CONNECTION_STATE_CONNECTING;
             if (esp_a2d_source_connect(entry->addr) != ESP_OK) {
@@ -259,6 +284,7 @@ static void bt_toggle_peer(bt_list_entry_t *entry)
                 splash(HZ, "Disconnect the current device first");
                 break;
             }
+            aac_setup_pending = false;
             bt_connection_state = ESP_A2D_CONNECTION_STATE_DISCONNECTING;
             if (esp_a2d_source_disconnect(entry->addr) != ESP_OK) {
                 bt_connection_state = ESP_A2D_CONNECTION_STATE_CONNECTED;
@@ -479,6 +505,8 @@ const char * bt_heap_info_getname(int selected_item, void * data, char * buffer,
                 return "current codec: aptX";
             } else if (current_codec == &a2dp_codec_sbc) {
                 return "current codec: SBC";
+            } else if (current_codec == &a2dp_codec_aac) {
+                return "current codec: AAC-LC";
             } else {
                 return "current codec: unknown";
             }
@@ -515,7 +543,7 @@ bool bt_heap_info(void)
 
 static volatile esp_a2d_audio_state_t bt_current_state = ESP_A2D_AUDIO_STATE_SUSPEND;
 
-uint32_t bt_codec_stack[DEFAULT_STACK_SIZE / sizeof(uint32_t)];
+uint32_t bt_codec_stack[(DEFAULT_STACK_SIZE + 8192) / sizeof(uint32_t)];
 static unsigned int bt_codec_thread;
 
 
@@ -556,6 +584,9 @@ static struct event_queue sink_control_queue;
 static esp_a2d_mcc_t new_pref_mcc;
 struct pcm_sink bt_pcm_sink;
 static esp_a2d_mcc_t peer_caps;
+static esp_a2d_mcc_t sbc_fallback_caps;
+static struct a2dp_peer_info bt_peer_info;
+static bool have_sbc_fallback;
 
 static int sink_suspended = 1;
 
@@ -643,6 +674,28 @@ static void bt_stop_playback(void)
     }
 }
 
+static bool bt_configure_codec(void)
+{
+    esp_a2d_mcc_t config = {0};
+    current_codec->init(&bt_pcm_sink.caps, &bt_peer_info, &config);
+    if (current_codec == &a2dp_codec_aac && !bt_aac_ready())
+        return false;
+    return esp_a2d_source_set_pref_mcc(conn_hdl, &config) == ESP_OK;
+}
+
+static bool bt_fallback_to_sbc(void)
+{
+    aac_setup_pending = false;
+    if (!have_sbc_fallback)
+        return false;
+
+    logf("AAC setup failed, falling back to SBC");
+    bt_stop_playback();
+    current_codec = &a2dp_codec_sbc;
+    peer_caps = sbc_fallback_caps;
+    return bt_configure_codec();
+}
+
 static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
     if (bt_shutting_down)
         return;
@@ -672,6 +725,13 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
                 btc_config_unlock();
             }
             bt_connection_state = param->conn_stat.state;
+            if (bt_connection_state == ESP_A2D_CONNECTION_STATE_DISCONNECTED &&
+                aac_setup_pending && !retrying_sbc) {
+                aac_setup_pending = false;
+                retrying_sbc = true;
+                if (esp_a2d_source_connect(bt_peer_addr) == ESP_OK)
+                    bt_connection_state = ESP_A2D_CONNECTION_STATE_CONNECTING;
+            }
             button_queue_post(BUTTON_REDRAW, 0);
             return;
         case ESP_A2D_MEDIA_CTRL_ACK_EVT:
@@ -704,53 +764,85 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
                 semaphore_release(&sink_control_sem);
             }
             return;
-        case ESP_A2D_REPORT_SNK_CODEC_CAPS_EVT: {
-            esp_a2d_mcc_t pref_mcc;
-            struct a2dp_peer_info peer_info = {
+        case ESP_A2D_REPORT_SNK_CODEC_CAPS_EVT:
+            if (!current_codec)
+                return;
+            conn_hdl = param->a2d_report_snk_codec_caps_stat.conn_hdl;
+            bt_peer_info = (struct a2dp_peer_info) {
                 .peer_mtu = param->a2d_report_snk_codec_caps_stat.mtu,
                 .peer_caps = &peer_caps,
-                .conn_hdl = param->a2d_report_snk_codec_caps_stat.conn_hdl,
+                .conn_hdl = conn_hdl,
                 .is_edr = btc_av_is_peer_edr(),
             };
-            conn_hdl = param->a2d_report_snk_codec_caps_stat.conn_hdl;
-            current_codec->init(&bt_pcm_sink.caps, &peer_info, &pref_mcc);
-            esp_err_t ret = esp_a2d_source_set_pref_mcc(param->a2d_report_snk_codec_caps_stat.conn_hdl, &pref_mcc);
-
-            if (ret != ESP_OK) {
-                panicf("%s a2dp source set pref mcc failed: %d", __func__, ret);
-            }
-            break;
-        }
+            aac_setup_pending = current_codec == &a2dp_codec_aac;
+            if (!bt_configure_codec() &&
+                (!aac_setup_pending || !bt_fallback_to_sbc()))
+                esp_a2d_source_disconnect(bt_peer_addr);
+            return;
         case ESP_A2D_REPORT_SNK_ALL_CODEC_CAPS_EVT: {
-            logf("a2d %d %d", event, param->a2d_report_snk_all_codec_caps_stat.sep_num);
-            bool done = false;
-            for (int codec_idx = 0; codec_idx < NUM_CODECS; codec_idx++) {
-                current_codec = codec_list[codec_idx];
-                for (uint32_t i = 0; i < param->a2d_report_snk_all_codec_caps_stat.sep_num; i++) {
-                    esp_a2d_mcc_t *sink_mcc = &param->a2d_report_snk_all_codec_caps_stat.sep_mcc[i].mcc;
-                    if (current_codec->is_acceptable(sink_mcc)) {
-                        memcpy(&peer_caps, sink_mcc, sizeof(esp_a2d_mcc_t));
-                        done = true;
-                        break;
-                    }
-                }
-                if (done) {
+            if (bt_connection_state == ESP_A2D_CONNECTION_STATE_CONNECTED && current_codec)
+                return;
+            unsigned int count = param->a2d_report_snk_all_codec_caps_stat.sep_num;
+            const esp_a2d_sep_mcc_t *seps = param->a2d_report_snk_all_codec_caps_stat.sep_mcc;
+            have_sbc_fallback = false;
+            aac_setup_pending = false;
+            current_codec = NULL;
+            for (unsigned int i = 0; i < count; i++) {
+                if (a2dp_codec_sbc.is_acceptable(&seps[i].mcc)) {
+                    sbc_fallback_caps = seps[i].mcc;
+                    have_sbc_fallback = true;
                     break;
                 }
             }
-            if (!done) { 
-                panicf("Unable to initialize suitable codec");
+
+            if (retrying_sbc && have_sbc_fallback) {
+                current_codec = &a2dp_codec_sbc;
+                peer_caps = sbc_fallback_caps;
+                return;
             }
-            break;
+            if (prefer_aac && !retrying_sbc) {
+                for (unsigned int i = 0; i < count; i++) {
+                    if (a2dp_codec_aac.is_acceptable(&seps[i].mcc)) {
+                        current_codec = &a2dp_codec_aac;
+                        peer_caps = seps[i].mcc;
+                        return;
+                    }
+                }
+            }
+            if (prefer_aac && have_sbc_fallback) {
+                current_codec = &a2dp_codec_sbc;
+                peer_caps = sbc_fallback_caps;
+                return;
+            }
+            for (int codec_idx = 0; codec_idx < NUM_CODECS; codec_idx++) {
+                for (unsigned int i = 0; i < count; i++) {
+                    if (codec_list[codec_idx]->is_acceptable(&seps[i].mcc)) {
+                        current_codec = codec_list[codec_idx];
+                        peer_caps = seps[i].mcc;
+                        return;
+                    }
+                }
+            }
+            return;
         }
         case ESP_A2D_SRC_SET_PREF_MCC_EVT:
-            logf("a2d %d %d", event, param->a2d_set_pref_mcc_stat.set_status);
+            if (bt_connection_state != ESP_A2D_CONNECTION_STATE_CONNECTED)
+                return;
+            logf("a2d codec configuration status %d", param->a2d_set_pref_mcc_stat.set_status);
+            if (param->a2d_set_pref_mcc_stat.set_status != ESP_BT_STATUS_SUCCESS && aac_setup_pending) {
+                if (!bt_fallback_to_sbc())
+                    esp_a2d_source_disconnect(bt_peer_addr);
+                return;
+            }
+            aac_setup_pending = false;
             if (sampr_switch_ongoing) {
                 sampr_switch_ongoing = false;
                 logf("starting playback: sampr switch done");
                 bt_sink_resume();
-            } else {
+            } else if (param->a2d_set_pref_mcc_stat.set_status == ESP_BT_STATUS_SUCCESS) {
                 esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+            } else {
+                esp_a2d_source_disconnect(bt_peer_addr);
             }
             return;
         case ESP_A2D_AUDIO_STATE_EVT:
@@ -824,6 +916,10 @@ void bt_sink_unlock(void) {
 }
 
 void bt_sink_set_freq(uint16_t freq) {
+    /* The experimental AAC endpoint always uses 44.1 kHz. */
+    if (current_codec == &a2dp_codec_aac)
+        return;
+
     sampr_switch_ongoing = true;
 
     logf("suspending playback: sampr switch start, to %d", freq);

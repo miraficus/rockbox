@@ -2063,18 +2063,12 @@ bt_status_t btc_a2d_src_audio_data_send(esp_a2d_conn_hdl_t conn_hdl, esp_a2d_aud
             break;
 #if (BTC_AV_CODEC_AAC_INCLUDED == TRUE)
         case BTC_AV_CODEC_M24: {
-            uint8_t *p_latm_buf = (uint8_t *)(p_buf + 1) + buf_offset;
-            uint16_t latm_hdr_cap = (uint16_t)(audio_buf->data - p_latm_buf);
-
-            data_len = audio_buf->data_len;
-
-            if (latm_hdr_cap == 0U || data_len + latm_hdr_cap > btc_av_cb.mtu) {
+            uint8_t *latm = (uint8_t *)(p_buf + 1) + buf_offset;
+            uint16_t capacity = audio_buf->data - latm;
+            data_len = btc_a2dp_latm_build_frame(cur_codec_info.info, audio_buf->data,
+                                                 audio_buf->data_len, latm, capacity);
+            if (!data_len || data_len > btc_av_cb.mtu)
                 return BT_STATUS_FAIL;
-            }
-            if (!btc_a2dp_latm_build_hdr(cur_codec_info.info, data_len, p_latm_buf, latm_hdr_cap)) {
-                return BT_STATUS_FAIL;
-            }
-            data_len += latm_hdr_cap;
             break;
         }
 #endif
@@ -2126,7 +2120,7 @@ uint16_t btc_a2d_conn_handle_get(void)
 
 void btc_av_audio_buff_alloc(uint16_t size, uint8_t **pp_buff, uint8_t **pp_data)
 {
-    uint8_t buf_offset = BTC_AUDIO_BUFF_OFFSET;
+    uint16_t buf_offset = BTC_AUDIO_BUFF_OFFSET;
 
     if (pp_buff == NULL || pp_data == NULL) {
         return;
@@ -2146,12 +2140,11 @@ void btc_av_audio_buff_alloc(uint16_t size, uint8_t **pp_buff, uint8_t **pp_data
             break;
 #if (BTC_AV_CODEC_AAC_INCLUDED == TRUE) && (BTC_AV_SRC_INCLUDED == TRUE)
         case BTC_AV_CODEC_M24: {
-            uint8_t latm_hdr = btc_a2dp_latm_au_prefix_bytes(cur_codec_info.info, size);
-
-            if (latm_hdr == 0U) {
+            /* The raw access unit follows a separate LATM output region. */
+            uint16_t latm_size = btc_a2dp_latm_frame_byte_len(cur_codec_info.info, size);
+            if (!latm_size || latm_size > UINT16_MAX - buf_offset)
                 return;
-            }
-            buf_offset += latm_hdr;
+            buf_offset += latm_size;
             break;
         }
 #endif

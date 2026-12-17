@@ -3078,6 +3078,7 @@ static const struct {
         { "Bluetooth menu", bt_scan },
         { "Bluetooth debug info", bt_heap_info },
         { "Bluetooth SBC bitrate", bt_sbc_bitrate_menu },
+        { "Bluetooth codec", bt_codec_preference_menu },
 #endif
 };
 

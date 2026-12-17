@@ -147,7 +147,7 @@ UINT8 bta_av_m24_cfg_in_external_codec_cap(UINT8 *p_cfg, UINT8 *p_cap)
 
     cfg_br = bta_av_m24_br(&cfg);
     cap_br = bta_av_m24_br(&cap);
-    if (cfg_br > cap_br) {
+    if (cap_br && cfg_br > cap_br) {
         return A2D_NS_BIT_RATE;
     }
 

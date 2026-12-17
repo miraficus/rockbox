@@ -190,6 +190,7 @@ keymaps/keymap-touchscreen.c
 bluetooth/bt.c
 bluetooth/bt_sw_volume.c
 bluetooth/codecs/sbc.c
+bluetooth/codecs/aac.c
 bluetooth/codecs/ldac.c
 bluetooth/codecs/aptx.c
 bluetooth/codecs/aptx_hd.c

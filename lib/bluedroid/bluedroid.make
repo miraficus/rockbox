@@ -21,6 +21,22 @@ INCLUDES += -I$(BLUEDROID_DIR)/export -I$(BLUEDROID_DIR)/include \
 			-I$(BLUEDROID_DIR)/libldac/abr/inc -I$(BLUEDROID_DIR)/encoder_for_aptx/include \
 			-I$(BLUEDROID_DIR)/encoder_for_aptxhd/include
 
+# VisualOn fixed-point AAC-LC encoder, pinned by the source submodule.
+VO_AAC_DIR := $(ROOTDIR)/lib/vo-aacenc
+VO_AAC_SRC := $(wildcard $(VO_AAC_DIR)/aacenc/src/*.c) \
+              $(VO_AAC_DIR)/aacenc/basic_op/basicop2.c \
+              $(VO_AAC_DIR)/aacenc/basic_op/oper_32b.c
+VO_AAC_OBJ := $(call c2obj, $(VO_AAC_SRC))
+OTHER_SRC += $(VO_AAC_SRC)
+INCLUDES += -I$(VO_AAC_DIR)/common/include
+VO_AAC_FLAGS = $(CFLAGS) -I$(VO_AAC_DIR)/aacenc/inc \
+               -I$(VO_AAC_DIR)/aacenc/basic_op -D__unused= \
+               -Wno-undef -Wno-unused-parameter -fwrapv -fgnu89-inline
+
+$(BUILDDIR)/lib/vo-aacenc/%.o: $(VO_AAC_DIR)/%.c
+	$(SILENT)mkdir -p $(dir $@)
+	$(call PRINTS,CC $(subst $(ROOTDIR)/,,$<))$(CC) $(VO_AAC_FLAGS) -c $< -o $@
+
 BLUEDROID_FLAGS := $(CFLAGS) -Wno-undef -Wno-unused-parameter -Wno-format -D_32BIT_FIXED_POINT
 
 $(BUILDDIR)/lib/bluedroid/%.o: $(BLUEDROID_DIR)/%.c
@@ -28,6 +44,6 @@ $(BUILDDIR)/lib/bluedroid/%.o: $(BLUEDROID_DIR)/%.c
 	$(call PRINTS,CC $(subst $(ROOTDIR)/,,$<))$(CC) \
 		$(BLUEDROID_FLAGS) -c $< -o $@
 
-$(LIBBLUEDROID): $(BLUEDROID_OBJ)
+$(LIBBLUEDROID): $(BLUEDROID_OBJ) $(VO_AAC_OBJ)
 	$(SILENT)$(shell rm -f $@)
 	$(call PRINTS,AR $(@F))$(AR) rcs $@ $^ >/dev/null
