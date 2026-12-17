@@ -215,7 +215,8 @@ enum current_activity {
     ACTIVITY_BOOKMARKSLIST,
     ACTIVITY_SHORTCUTSMENU,
     ACTIVITY_ID3SCREEN,
-    ACTIVITY_USBSCREEN
+    ACTIVITY_USBSCREEN,
+    ACTIVITY_BLUETOOTH
 };
 
 /* custom string representation of activity */

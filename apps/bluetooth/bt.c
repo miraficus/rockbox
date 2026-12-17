@@ -17,6 +17,7 @@
 #include "esp_bt_main.h"
 #include "esp_gap_bt_api.h"
 #include "list.h"
+#include "lang.h"
 #include "logf.h"
 #include "panic.h"
 #include "pcm-internal.h"
@@ -321,11 +322,15 @@ static const char *bt_getname(int selected, void *data, char *buffer, size_t buf
 bool bt_scan(void)
 {
     struct simplelist_info info;
-    simplelist_info_init(&info, "Bluetooth", bt_menu_count(), NULL);
+    simplelist_info_init(&info, str(LANG_BLUETOOTH), bt_menu_count(), NULL);
     info.scroll_all = false;
     info.action_callback = bt_action_callback;
     info.get_name = bt_getname;
-    return simplelist_show_list(&info);
+
+    push_activity_without_refresh(ACTIVITY_BLUETOOTH);
+    bool usb = simplelist_show_list(&info);
+    pop_current_activity();
+    return usb;
 }
 
 static void process_inquiry_scan_result(esp_bt_gap_cb_param_t *param)
