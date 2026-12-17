@@ -3077,6 +3077,7 @@ static const struct {
 #ifdef HAVE_BLUETOOTH
         { "Bluetooth menu", bt_scan },
         { "Bluetooth debug info", bt_heap_info },
+        { "Bluetooth SBC bitrate", bt_sbc_bitrate_menu },
 #endif
 };
 

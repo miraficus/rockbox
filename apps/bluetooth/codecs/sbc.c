@@ -23,6 +23,8 @@
 #include "bluetooth/codecs.h"
 #include "bluetooth/bt.h"
 #include "bt_hci.h"
+#include "settings.h"
+#include "splash.h"
 #include "stack/a2d_sbc.h"
 #include "stack/avdt_api.h"
 
@@ -39,10 +41,32 @@
 // A2DP SBC encoder interval in milliseconds.
 #define A2DP_SBC_ENCODER_INTERVAL_MS 20
 
-/* High quality quality setting @ 44.1 khz */
+/* High quality SBC target at 44.1 kHz */
 #define A2DP_SBC_DEFAULT_BITRATE 328
 
 #define A2DP_SBC_NON_EDR_MAX_RATE 229
+#define A2DP_SBC_LOW_BITRATE 192
+
+static int sbc_bitrate_preset;
+static const uint16_t sbc_bitrates[] = {
+  0, A2DP_SBC_DEFAULT_BITRATE, A2DP_SBC_NON_EDR_MAX_RATE, A2DP_SBC_LOW_BITRATE,
+};
+
+bool bt_sbc_bitrate_menu(void)
+{
+  static const struct opt_items options[] = {
+    { "Default", -1 },
+    { "328 kb/s", -1 },
+    { "229 kb/s", -1 },
+    { "192 kb/s", -1 },
+  };
+  int previous = sbc_bitrate_preset;
+  bool usb = set_option("Bluetooth SBC bitrate", &sbc_bitrate_preset, RB_INT,
+                        options, ARRAYLEN(options), NULL);
+  if (!usb && sbc_bitrate_preset != previous)
+    splash(2 * HZ, "Reconnect headphones to apply");
+  return usb;
+}
 
 #define A2DP_SBC_MAX_PCM_ITER_NUM_PER_TICK 3
 
@@ -92,6 +116,7 @@ typedef struct {
   esp_a2d_mcc_t peer_params;
   uint16_t peer_mtu;
   bool peer_is_edr;
+  uint16_t target_bitrate;
   esp_a2d_conn_hdl_t peer;
   uint32_t timestamp; /* Timestamp for the A2DP frames */
   SBC_ENC_PARAMS sbc_encoder_params;
@@ -111,7 +136,7 @@ static void a2dp_sbc_get_num_frame_iteration(uint8_t* num_of_iterations, uint8_t
                                              uint64_t timestamp_us);
 static uint16_t adjust_effective_mtu(void);
 static uint8_t calculate_max_frames_per_packet(void);
-static uint16_t a2dp_sbc_source_rate(void);
+static uint16_t a2dp_sbc_source_rate(bool peer_is_edr);
 static uint32_t a2dp_sbc_frame_length(void);
 static void a2dp_sbc_feeding_reset(void);
 
@@ -150,6 +175,7 @@ void a2dp_sbc_encoder_init(struct pcm_sink_caps *caps, const struct a2dp_peer_in
   a2dp_sbc_encoder_cb.peer_mtu = peer->peer_mtu;
   a2dp_sbc_encoder_cb.peer = peer->conn_hdl;
   a2dp_sbc_encoder_cb.peer_is_edr = peer->is_edr;
+  a2dp_sbc_encoder_cb.target_bitrate = a2dp_sbc_source_rate(peer->is_edr);
 
   // NOTE: Ignore the restart_input / restart_output flags - this initization
   // happens when the audio session is (re)started.
@@ -225,7 +251,7 @@ static void a2dp_sbc_encoder_update(int16_t freq, esp_a2d_mcc_t *pref_mcc, bool*
   }
 
   // Set the initial target bit rate
-  p_encoder_params->u16BitRate = a2dp_sbc_source_rate();
+  p_encoder_params->u16BitRate = a2dp_sbc_encoder_cb.target_bitrate;
 
   a2dp_sbc_encoder_cb.TxAaMtuSize = adjust_effective_mtu();
 
@@ -608,11 +634,13 @@ static uint8_t calculate_max_frames_per_packet(void) {
   return result;
 }
 
-static uint16_t a2dp_sbc_source_rate(void) {
-  uint16_t rate = a2dp_sbc_encoder_cb.peer_is_edr ?
-                  A2DP_SBC_DEFAULT_BITRATE : A2DP_SBC_NON_EDR_MAX_RATE;
-  unsigned int limit = bt_hci_sbc_bitrate_limit();
-  return limit && limit < rate ? limit : rate;
+static uint16_t a2dp_sbc_source_rate(bool peer_is_edr)
+{
+  uint16_t ceiling = peer_is_edr ? A2DP_SBC_DEFAULT_BITRATE : A2DP_SBC_NON_EDR_MAX_RATE;
+  unsigned int rate = sbc_bitrates[sbc_bitrate_preset];
+  if (!rate)
+    rate = bt_hci_sbc_bitrate_limit();
+  return rate && rate < ceiling ? rate : ceiling;
 }
 
 static uint32_t a2dp_sbc_frame_length(void) {
