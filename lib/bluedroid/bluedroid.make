@@ -29,8 +29,9 @@ VO_AAC_SRC := $(wildcard $(VO_AAC_DIR)/aacenc/src/*.c) \
 VO_AAC_OBJ := $(call c2obj, $(VO_AAC_SRC))
 OTHER_SRC += $(VO_AAC_SRC)
 INCLUDES += -I$(VO_AAC_DIR)/common/include
-VO_AAC_FLAGS = $(CFLAGS) -I$(VO_AAC_DIR)/aacenc/inc \
-               -I$(VO_AAC_DIR)/aacenc/basic_op -D__unused= \
+VO_AAC_PRIVATE_INCLUDES := -I$(VO_AAC_DIR)/aacenc/inc -I$(VO_AAC_DIR)/aacenc/basic_op
+OTHER_INC += $(VO_AAC_PRIVATE_INCLUDES)
+VO_AAC_FLAGS = $(CFLAGS) $(VO_AAC_PRIVATE_INCLUDES) -D__unused= \
                -Wno-undef -Wno-unused-parameter -fwrapv -fgnu89-inline
 
 $(BUILDDIR)/lib/vo-aacenc/%.o: $(VO_AAC_DIR)/%.c

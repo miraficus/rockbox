@@ -69,6 +69,11 @@ jobs:
           ../tools/configure --target=erosqnative --type=n
           make -j"$(nproc)"
           make zip
+          mkdir -p .rockbox/docs
+          cp ../lib/vo-aacenc/COPYING .rockbox/docs/vo-aacenc-COPYING.txt
+          cp ../lib/vo-aacenc/NOTICE .rockbox/docs/vo-aacenc-NOTICE.txt
+          cp ../lib/vo-aacenc/aacenc/NOTICE .rockbox/docs/vo-aacenc-encoder-NOTICE.txt
+          zip -q rockbox.zip .rockbox/docs/vo-aacenc-*.txt
           unzip -tq rockbox.zip
           unzip -Z1 rockbox.zip | grep -Fx '.rockbox/rockbox.erosq'
           unzip -Z1 rockbox.zip | grep -Fx '.rockbox/fw/erosqnative_hw3.psr.bin'
