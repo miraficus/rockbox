@@ -49,6 +49,17 @@ typedef struct {
 } bt_list_entry_t;
 
 static bt_list_entry_t bt_entries[BT_MAX_ENTRIES + 1];
+static esp_bd_addr_t bt_peer_addr;
+static volatile esp_a2d_connection_state_t bt_connection_state;
+static volatile bool bt_discovering;
+static volatile bool bt_shutting_down;
+
+static bool bt_enabled(void)
+{
+    return esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED;
+}
+
+static void bt_stop_playback(void);
 
 static struct a2dp_codec *current_codec = NULL;
 
@@ -65,7 +76,7 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
 static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param);
 static void bt_app_avrc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param);
 
-static bool bluetooth_enable_discover(void)
+static bool bluetooth_enable(void)
 {
     esp_err_t ret;
     if (esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_ENABLED) {
@@ -175,84 +186,143 @@ static bool bluetooth_enable_discover(void)
         }
         bt_entries[num_bonded_addrs].valid = false;
     }
-    if ((ret = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 5, 0)) != ESP_OK) {
-        panicf("%s start discovery failed: %d", __func__, ret);
-    }
     return true;
 }
 
-int bt_action_callback(int action, struct gui_synclist *lists)
+static void bt_start_discovery(void)
 {
-    switch (action) {
-        case ACTION_REDRAW: {
-            int size = 0;
-            while (bt_entries[size].valid && size < BT_MAX_ENTRIES) {
-                size++;
-            }
-            gui_synclist_set_nb_items(lists, size * 2);
-            return ACTION_REDRAW;
-        }
-        case ACTION_STD_OK: {
-            bt_list_entry_t *entry = (bt_entries + (lists->selected_item / 2));
-            esp_err_t ret;
-            if ((ret = esp_a2d_source_connect(entry->addr)) != ESP_OK) {
-                panicf("%s a2dp connect failed: %d", __func__, ret);
-            }
-            return ACTION_NONE;
-        }
-        case ACTION_STD_CONTEXT: {
-            bt_list_entry_t *entry = (bt_entries + (lists->selected_item / 2));
-            esp_err_t ret;
-            if ((ret = esp_a2d_source_disconnect(entry->addr)) != ESP_OK) {
-                panicf("%s a2dp disconnect failed: %d", __func__, ret);
-            }
-            return ACTION_NONE;
-        }
-        case ACTION_STD_MENU: {
-            bt_save_volume();
-            esp_bt_gap_cancel_discovery();
-            esp_a2d_source_deinit();
-            esp_avrc_tg_deinit();
-            esp_bluedroid_disable();
-            esp_bluedroid_deinit();
-            bt_hci_disable();
-            return ACTION_STD_CANCEL;
-        }
-        default:
-            return action;
+    if (bt_discovering)
+        return;
+
+    bt_discovering = true;
+    if (esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 5, 0) != ESP_OK) {
+        bt_discovering = false;
+        splash(HZ, "Bluetooth search failed");
     }
 }
 
-const char * bt_getname(int selected_item, void * data, char * buffer, size_t buffer_len)
+static void bluetooth_disable(void)
 {
-    bt_list_entry_t *entry = (bt_entries + (selected_item / 2));
-    if (selected_item % 2 == 0) {
-        return entry->name;
-    } else {
-        if (entry->rssi == -128) {
-            snprintf(buffer, buffer_len, ESP_BD_ADDR_STR " (Saved)", ESP_BD_ADDR_HEX(entry->addr));
-        } else {
-            snprintf(buffer, buffer_len, "%d dBm " ESP_BD_ADDR_STR, entry->rssi, ESP_BD_ADDR_HEX(entry->addr));
+    bt_shutting_down = true;
+    if (bt_discovering)
+        esp_bt_gap_cancel_discovery();
+    bt_stop_playback();
+    bt_save_volume();
+
+    esp_a2d_source_deinit();
+    esp_avrc_ct_deinit();
+    esp_avrc_tg_deinit();
+    if (esp_bluedroid_disable() != ESP_OK || esp_bluedroid_deinit() != ESP_OK) {
+        bt_shutting_down = false;
+        splash(HZ, "Bluetooth shutdown failed");
+        return;
+    }
+    bt_hci_disable();
+    bt_discovering = false;
+    bt_connection_state = ESP_A2D_CONNECTION_STATE_DISCONNECTED;
+    bt_shutting_down = false;
+}
+
+static int bt_menu_count(void)
+{
+    if (!bt_enabled())
+        return 1;
+
+    int size = 0;
+    while (size < BT_MAX_ENTRIES && bt_entries[size].valid)
+        size++;
+    return size + 2;
+}
+
+static bool bt_is_current_peer(const uint8_t *addr)
+{
+    return bt_connection_state != ESP_A2D_CONNECTION_STATE_DISCONNECTED &&
+           memcmp(bt_peer_addr, addr, ESP_BD_ADDR_LEN) == 0;
+}
+
+static void bt_toggle_peer(bt_list_entry_t *entry)
+{
+    switch (bt_connection_state) {
+        case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
+            if (bt_discovering)
+                esp_bt_gap_cancel_discovery();
+            memcpy(bt_peer_addr, entry->addr, ESP_BD_ADDR_LEN);
+            bt_connection_state = ESP_A2D_CONNECTION_STATE_CONNECTING;
+            if (esp_a2d_source_connect(entry->addr) != ESP_OK) {
+                bt_connection_state = ESP_A2D_CONNECTION_STATE_DISCONNECTED;
+                splash(HZ, "Bluetooth connection failed");
+            }
+            break;
+        case ESP_A2D_CONNECTION_STATE_CONNECTED:
+            if (!bt_is_current_peer(entry->addr)) {
+                splash(HZ, "Disconnect the current device first");
+                break;
+            }
+            bt_connection_state = ESP_A2D_CONNECTION_STATE_DISCONNECTING;
+            if (esp_a2d_source_disconnect(entry->addr) != ESP_OK) {
+                bt_connection_state = ESP_A2D_CONNECTION_STATE_CONNECTED;
+                splash(HZ, "Bluetooth disconnect failed");
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static int bt_action_callback(int action, struct gui_synclist *lists)
+{
+    if (action == ACTION_STD_OK) {
+        int selected = gui_synclist_get_sel_pos(lists);
+        if (selected == 0) {
+            if (bt_enabled())
+                bluetooth_disable();
+            else if (bluetooth_enable())
+                bt_start_discovery();
+        } else if (selected == 1 && bt_enabled()) {
+            if (bt_connection_state == ESP_A2D_CONNECTION_STATE_DISCONNECTED ||
+                bt_connection_state == ESP_A2D_CONNECTION_STATE_CONNECTED)
+                bt_start_discovery();
+        } else if (selected >= 2 && selected < bt_menu_count()) {
+            bt_toggle_peer(&bt_entries[selected - 2]);
         }
+        action = ACTION_REDRAW;
+    }
+
+    if (action == ACTION_REDRAW)
+        gui_synclist_set_nb_items(lists, bt_menu_count());
+    return action;
+}
+
+static const char *bt_getname(int selected, void *data, char *buffer, size_t buffer_len)
+{
+    (void)data;
+    if (selected == 0)
+        return bt_enabled() ? "Bluetooth: On" : "Bluetooth: Off";
+    if (selected == 1)
+        return bt_discovering ? "Searching..." : "Search devices";
+
+    const bt_list_entry_t *entry = &bt_entries[selected - 2];
+    if (!bt_is_current_peer(entry->addr)) {
+        if (entry->rssi == -128)
+            return entry->name;
+        snprintf(buffer, buffer_len, "%s (%d dBm)", entry->name, entry->rssi);
         return buffer;
     }
+
+    const char *status = "Connected";
+    if (bt_connection_state == ESP_A2D_CONNECTION_STATE_CONNECTING)
+        status = "Connecting";
+    else if (bt_connection_state == ESP_A2D_CONNECTION_STATE_DISCONNECTING)
+        status = "Disconnecting";
+    snprintf(buffer, buffer_len, "%s: %s", status, entry->name);
+    return buffer;
 }
 
 bool bt_scan(void)
 {
     struct simplelist_info info;
-
-
-    if (!bluetooth_enable_discover())
-        return false;
-    int size = 0;
-    while (bt_entries[size].valid && size < BT_MAX_ENTRIES) {
-        size++;
-    }
-
-    simplelist_info_init(&info, "Bluetooth devices:", size, NULL);
+    simplelist_info_init(&info, "Bluetooth", bt_menu_count(), NULL);
     info.scroll_all = false;
-    info.selection_size = 2;
     info.action_callback = bt_action_callback;
     info.get_name = bt_getname;
     return simplelist_show_list(&info);
@@ -328,7 +398,8 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
             process_inquiry_scan_result(param);
             return;
         case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
-            logf("gap %d %d", event, param->disc_st_chg.state);
+            bt_discovering = param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED;
+            button_queue_post(BUTTON_REDRAW, 0);
             return;
         case ESP_BT_GAP_CFM_REQ_EVT:
             logf("gap %d %d", event, param->cfm_req.num_val);
@@ -437,9 +508,10 @@ bool bt_heap_info(void)
     return simplelist_show_list(&info);
 }
 
-static esp_a2d_audio_state_t bt_current_state = ESP_A2D_AUDIO_STATE_SUSPEND;
+static volatile esp_a2d_audio_state_t bt_current_state = ESP_A2D_AUDIO_STATE_SUSPEND;
 
 uint32_t bt_codec_stack[DEFAULT_STACK_SIZE / sizeof(uint32_t)];
+static unsigned int bt_codec_thread;
 
 
 static void bt_codec_task(void)
@@ -459,8 +531,10 @@ static void bt_codec_task(void)
             current_codec->tick();
             next_ms += current_codec->get_period();
             ticked += current_codec->get_period();
-        } while ((next_ms * HZ) / 1000 <= current_tick);
-        sleep(((next_ms * HZ) / 1000) - current_tick);
+        } while (bt_current_state == ESP_A2D_AUDIO_STATE_STARTED &&
+                 (next_ms * HZ) / 1000 <= current_tick);
+        if (bt_current_state == ESP_A2D_AUDIO_STATE_STARTED)
+            sleep(((next_ms * HZ) / 1000) - current_tick);
     }
     if (current_codec == NULL) {
         thread_exit();
@@ -544,10 +618,37 @@ bool bt_sink_resume(void) {
     return false;
 }
 
+static void bt_join_codec(void)
+{
+    bt_current_state = ESP_A2D_AUDIO_STATE_SUSPEND;
+    if (bt_codec_thread) {
+        thread_wait(bt_codec_thread);
+        bt_codec_thread = 0;
+    }
+}
+
+static void bt_stop_playback(void)
+{
+    bt_join_codec();
+    if (current_codec != NULL) {
+        pcm_switch_sink(PCM_SINK_BUILTIN);
+        sound_set_balance(global_settings.balance);
+        current_codec->deinit();
+        current_codec = NULL;
+    }
+}
+
 static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
+    if (bt_shutting_down)
+        return;
     switch (event) {
         case ESP_A2D_CONNECTION_STATE_EVT:
             logf("a2d %d %d", event, param->conn_stat.state);
+            if (bt_connection_state != ESP_A2D_CONNECTION_STATE_DISCONNECTED &&
+                !bt_is_current_peer(param->conn_stat.remote_bda))
+                return;
+
+            memcpy(bt_peer_addr, param->conn_stat.remote_bda, ESP_BD_ADDR_LEN);
             if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
                 semaphore_init(&sink_control_sem, 1, 0);
                 queue_init(&sink_control_queue, false);
@@ -559,20 +660,18 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
                 bt_update_volume(true);
                 esp_bt_gap_read_remote_name(param->conn_stat.remote_bda);
             } else if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED || param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTING) {
-                if (current_codec != NULL) {
-                    bt_current_state = ESP_A2D_AUDIO_STATE_SUSPEND;
-                    current_codec->deinit();
-                    current_codec = NULL;
-                    pcm_switch_sink(PCM_SINK_BUILTIN);
-                    sound_set_balance(global_settings.balance);
-                }
+                bt_stop_playback();
                 bt_save_volume();
                 btc_config_lock();
                 bt_volume_peer[0] = '\0';
                 btc_config_unlock();
             }
+            bt_connection_state = param->conn_stat.state;
+            button_queue_post(BUTTON_REDRAW, 0);
             return;
         case ESP_A2D_MEDIA_CTRL_ACK_EVT:
+            if (bt_connection_state != ESP_A2D_CONNECTION_STATE_CONNECTED || current_codec == NULL)
+                return;
             logf("a2d %d %d %d", event, param->media_ctrl_stat.cmd, param->media_ctrl_stat.status);
             if (param->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY) {
                 bt_balance = global_settings.balance;
@@ -583,11 +682,14 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
                 esp_a2d_source_set_pref_mcc(conn_hdl, &new_pref_mcc);
             }
             if (param->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_SUSPEND && param->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                bt_current_state = ESP_A2D_AUDIO_STATE_SUSPEND;
+                bt_join_codec();
             } else if (param->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START && param->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                bt_current_state = ESP_A2D_AUDIO_STATE_STARTED;
+                bt_join_codec();
                 current_codec->feeding_reset();
-                create_thread(bt_codec_task, bt_codec_stack, DEFAULT_STACK_SIZE, 0, "bt_codec" IF_PRIO(, PRIORITY_BLUETOOTH));
+                bt_current_state = ESP_A2D_AUDIO_STATE_STARTED;
+                bt_codec_thread = create_thread(bt_codec_task, bt_codec_stack,
+                                               sizeof(bt_codec_stack), 0, "bt_codec"
+                                               IF_PRIO(, PRIORITY_BLUETOOTH));
             }
             struct queue_event ev;
             queue_wait_w_tmo(&sink_control_queue, &ev, TIMEOUT_NOBLOCK);

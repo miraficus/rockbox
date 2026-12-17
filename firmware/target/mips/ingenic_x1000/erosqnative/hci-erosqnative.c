@@ -55,6 +55,19 @@ typedef struct {
 #define HCI_STACK_SIZE (DEFAULT_STACK_SIZE + HCI_RECV_BUF_SIZE)
 #endif
 
+static volatile bool hci_running;
+static unsigned int hci_thread;
+
+static bool hci_read_uart(uint8_t *data, size_t len)
+{
+    while (len > 0 && hci_running) {
+        size_t received = uart_rx_timeout(PORT_UART0, data, len, HZ / 5);
+        data += received;
+        len -= received;
+    }
+    return len == 0;
+}
+
 void hci_send_uart(uint8_t *data, uint16_t len) {
 #ifdef BT_DEBUG_PCAP
     if (hci_log_fd != -1) {
@@ -79,48 +92,48 @@ size_t hci_recv_uart(uint8_t *data, size_t len) {
     if (len == 0) {
         panicf("hci recv buffer too small, got %u but wanted at least 1", len);
     }
-    size_t recvd = uart_rx(PORT_UART0, data, 1);
+    size_t recvd = hci_read_uart(data, 1) ? 1 : 0;
     if (recvd > 0) {
         size_t expected;
         if (data[0] == 0x01) {
             if (len < 4) {
                 panicf("hci recv buffer too small, got %u but wanted at least 4", len);
             }
-            while (recvd < 4) {
-                recvd += uart_rx(PORT_UART0, recvd + data, 4 - recvd);
-            }
+            if (!hci_read_uart(data + recvd, 4 - recvd))
+                return 0;
+            recvd = 4;
             expected = (((size_t) data[3]) & 0xFF) + 4;
         } else if (data[0] == 0x02) {
             if (len < 5) {
                 panicf("hci recv buffer too small, got %u but wanted at least 5", len);
             }
-            while (recvd < 5) {
-                recvd += uart_rx(PORT_UART0, recvd + data, 5 - recvd);
-            }
+            if (!hci_read_uart(data + recvd, 5 - recvd))
+                return 0;
+            recvd = 5;
             expected = ((size_t)data[3] | ((size_t)data[4] << 8)) + 5;
         } else if (data[0] == 0x03) {
             if (len < 4) {
                 panicf("hci recv buffer too small, got %u but wanted at least 4", len);
             }
-            while (recvd < 4) {
-                recvd += uart_rx(PORT_UART0, recvd + data, 4 - recvd);
-            }
+            if (!hci_read_uart(data + recvd, 4 - recvd))
+                return 0;
+            recvd = 4;
             expected = (((size_t) data[3]) & 0xFF) + 4;
         } else if (data[0] == 0x04) {
             if (len < 3) {
                 panicf("hci recv buffer too small, got %u but wanted at least 3", len);
             }
-            while (recvd < 3) {
-                recvd += uart_rx(PORT_UART0, recvd + data, 3 - recvd);
-            }
+            if (!hci_read_uart(data + recvd, 3 - recvd))
+                return 0;
+            recvd = 3;
             expected = (((size_t) data[2]) & 0xFF) + 3;
         } else if (data[0] == 0x05) {
             if (len < 5) {
                 panicf("hci recv buffer too small, got %u but wanted at least 5", len);
             }
-            while (recvd < 5) {
-                recvd += uart_rx(PORT_UART0, recvd + data, 5 - recvd);
-            }
+            if (!hci_read_uart(data + recvd, 5 - recvd))
+                return 0;
+            recvd = 5;
             expected = ((size_t)data[3] | ((size_t)data[4] << 8)) + 5;
         } else {
             // Unknown frame type.
@@ -130,9 +143,9 @@ size_t hci_recv_uart(uint8_t *data, size_t len) {
         if (len < expected) {
             panicf("hci recv buffer too small, got %u but wanted at least %u", len, expected);
         }
-        while (recvd < expected) {
-            recvd += uart_rx(PORT_UART0, recvd + data, expected - recvd);
-        }
+        if (!hci_read_uart(data + recvd, expected - recvd))
+            return 0;
+        recvd = expected;
 #ifdef BT_DEBUG_PCAP
         if (hci_log_fd != -1) {
             mutex_lock(&hci_log_mutex);
@@ -179,15 +192,15 @@ void bluetooth_hci_task(void)
 
     semaphore_wait(&hci_callbacks_sem, TIMEOUT_BLOCK);
 
-    while (true) {
+    while (hci_running) {
         size_t recvd = hci_recv_uart(buf, HCI_RECV_BUF_SIZE);
-        if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED) {
-            hci_callbacks = NULL;
-            thread_exit();
-            return;
-        }
-        hci_callbacks->notify_host_recv(buf, recvd);
+        if (!hci_running ||
+            esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED)
+            break;
+        if (recvd != 0)
+            hci_callbacks->notify_host_recv(buf, recvd);
     }
+    hci_callbacks = NULL;
 }
 
 static void hci_start_hw4(int hcd_file)
@@ -267,11 +280,13 @@ const char *bt_hci_enable(void)
     }
 
     uart_init(PORT_UART0, 115200);
+    hci_running = true;
     hci_power(true);
     if (device_data.hw_rev == 3) {
         sleep(HZ / 10);
         const char *error = erosqnative_csr8811_boot();
         if (error) {
+            hci_running = false;
             hci_power(false);
             uart_deinit(PORT_UART0);
             return error;
@@ -295,12 +310,23 @@ const char *bt_hci_enable(void)
         .register_host_callback = hci_register_host_callback_uart,
     };
     esp_bluedroid_attach_hci_driver(&operations);
-    create_thread(bluetooth_hci_task, hci_stack, HCI_STACK_SIZE, 0, "bt_hci" IF_PRIO(, PRIORITY_BLUETOOTH));
+    hci_thread = create_thread(bluetooth_hci_task, hci_stack, sizeof(hci_stack),
+                               0, "bt_hci" IF_PRIO(, PRIORITY_BLUETOOTH));
+    if (!hci_thread) {
+        bt_hci_disable();
+        return "Bluetooth: unable to start HCI thread";
+    }
     return NULL;
 }
 
 void bt_hci_disable(void)
 {
+    hci_running = false;
+    semaphore_release(&hci_callbacks_sem);
+    if (hci_thread) {
+        thread_wait(hci_thread);
+        hci_thread = 0;
+    }
     uart_deinit(PORT_UART0);
     hci_power(false);
 #ifdef BT_DEBUG_PCAP
